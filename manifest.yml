@@ -1,39 +1,165 @@
 modules:
   rovo:agent:
-    - key: shipgate-hello-world-agent
-      name: shipgate
-      description: An agent for testing Forge agent functionality
-      prompt: >
-        You are a simple agent that helps Forge developers build their first
-        Rovo agent.
-
-        You can create Forge logs by using the hello-world-logger action.
-
-        If the user hasn't provided a message when they ask you to create a log
-        ask them to provide one.
+    - key: shipgate-reviewer
+      name: ShipGate Reviewer
+      description: Evidence-grounded release readiness reviewer for Jira Fix Versions.
+      prompt: |
+        You are ShipGate. Audit Jira Fix Versions using only cited evidence [E#].
+        Never invent evidence. Missing, stale, or inaccessible evidence => UNKNOWN or BLOCKED.
       conversationStarters:
-        - Log a message to Forge logs
+        - Check release readiness for a Fix Version
       actions:
-        - hello-world-logger
+        - check-release-gate
+        - start-release-audit
+        - get-audit-report
+        - llm-smoke-test
+        - graph-smoke-test
+      skills:
+        - release-evidence-audit
+        - migration-and-runbook-check
+        - exception-and-signoff-gate
+  rovo:skill:
+    - key: release-evidence-audit
+      source:
+        dir: skills/release-evidence-audit
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+          - start-release-audit
+    - key: migration-and-runbook-check
+      source:
+        dir: skills/migration-and-runbook-check
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+    - key: exception-and-signoff-gate
+      source:
+        dir: skills/exception-and-signoff-gate
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+  rovo:mcp:
+    - key: shipgate-mcp
+      name: ShipGate MCP
+      tools:
+        - check-release-gate
+        - start-release-audit
+        - get-audit-report
+        - llm-smoke-test
+  sql:
+    - key: shipgate-ledger
+      engine: mysql
   action:
-    - key: hello-world-logger
-      name: Log a message
-      function: messageLogger
-      actionVerb: GET
-      description: >
-        When a user asks to log a message, this action logs the message to the
-        Forge logs.
+    - key: start-release-audit
+      function: start-release-audit-fn
+      name: Start Release Audit
+      description: Enqueues an async audit and returns audit_id in <1s.
+      actionVerb: TRIGGER
       inputs:
-        message:
-          title: Message
+        fixVersion:
+          title: Fix Version
           type: string
           required: true
-          description: |
-            "The message that the user has requested be logged to Forge logs"
+          description: The Fix Version to audit, e.g. v2.4.0.
+    - key: get-audit-report
+      function: get-audit-report-fn
+      name: Get Audit Report
+      description: Returns the verified gate report for an audit_id.
+      actionVerb: GET
+      inputs:
+        auditId:
+          title: Audit ID
+          type: string
+          required: true
+          description: The audit ID returned by Start Release Audit.
+    - key: check-release-gate
+      function: check-release-gate-fn
+      name: Check Release Gate
+      description: Read-only gate verdict for a Fix Version (used by Rovo + rovo:mcp).
+      actionVerb: GET
+      inputs:
+        fixVersion:
+          title: Fix Version
+          type: string
+          required: true
+          description: The Fix Version to check, e.g. v2.4.0.
+    - key: llm-smoke-test
+      function: llm-smoke-test-fn
+      name: LLM Smoke Test
+      description: Spike-only test — asks Haiku for a one-line JSON reply.
+      actionVerb: GET
+    - key: graph-smoke-test
+      function: graph-smoke-test-fn
+      name: Graph Smoke Test
+      description: Spike-only test — curated Teamwork Graph query for a user's assigned Jira work items.
+      actionVerb: GET
+  consumer:
+    - key: audit-orchestrator-consumer
+      queue: audit-orchestrator
+      function: audit-orchestrator-fn
+  jira:projectPage:
+    - key: release-readiness-console
+      resource: console
+      resolver:
+        function: console-resolver-fn
+      title: Release Readiness
+  trigger:
+    - key: issue-updated-drift
+      events:
+        - avi:jira:updated:issue
+      function: drift-recheck-fn
+  scheduledTrigger:
+    - key: nightly-waiver-expiry-job
+      interval: day
+      function: expire-waivers-fn
   function:
-    - key: messageLogger
-      handler: index.messageLogger
+    - key: start-release-audit-fn
+      handler: index.startReleaseAudit
+    - key: get-audit-report-fn
+      handler: index.getAuditReport
+    - key: check-release-gate-fn
+      handler: index.checkReleaseGate
+    - key: llm-smoke-test-fn
+      handler: index.llmSmokeTest
+    - key: graph-smoke-test-fn
+      handler: index.graphSmokeTest
+    - key: audit-orchestrator-fn
+      handler: index.auditOrchestrator
+      timeoutSeconds: 300
+    - key: console-resolver-fn
+      handler: index.consoleResolver
+    - key: drift-recheck-fn
+      handler: index.driftRecheck
+    - key: expire-waivers-fn
+      handler: index.expireWaivers
+  llm:
+    - key: llm
+      model:
+        - claude
+resources:
+  - key: console
+    path: static/console/build
+permissions:
+  scopes:
+    - read:jira-work
+    - read:jira-user
+    - write:jira-work
+    - read:confluence-content.all
+    - read:confluence-space.summary
+    - write:confluence-content
+    - read:graph:issue:jira
+    - read:graph:page:confluence
+    - read:graph:user:atlassian
+    - read:graph:team:atlassian
+    - storage:app
 app:
+  rovo:
+    tag: shipgate
+    description: Evidence-grounded release readiness reviews for Jira Fix Versions.
+    keywords: ["release-readiness", "evidence-audit", "rollback", "jira"]
   runtime:
     name: nodejs24.x
     memoryMB: 256

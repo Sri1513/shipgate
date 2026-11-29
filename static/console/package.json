@@ -1,0 +1,1 @@
+{"dependencies":{"@forge/bridge":"7.4.0"},"devDependencies":{"vite":"8.4.0"},"name":"shipgate-console","private":true,"scripts":{"build":"vite build"},"type":"module","version":"0.1.0"}

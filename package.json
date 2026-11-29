@@ -4,5 +4,12 @@
   "description": "a sample forge app with rovo-agent module",
   "main": "index.js",
   "private": true,
-  "license": "MIT"
+  "license": "MIT",
+  "dependencies": {
+    "@forge/api": "^8.5.1",
+    "@forge/events": "^3.0.11",
+    "@forge/llm": "^1.1.0",
+    "@forge/resolver": "^2.0.2",
+    "@forge/sql": "^4.0.11"
+  }
 }

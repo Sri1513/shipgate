@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>ShipGate Console — spike</title>
+  <style>
+    body { font-family: sans-serif; margin: 16px; }
+    button { margin: 4px 4px 4px 0; padding: 6px 12px; }
+    #out { background: #f4f4f4; padding: 12px; white-space: pre-wrap; margin-top: 12px; }
+  </style>
+</head>
+<body>
+  <h2>ShipGate Console — spike test buttons</h2>
+  <p>Each button invokes the matching stub handler through the Console resolver. The real console lands in Sprint 3 (SHIP-27).</p>
+  <label>Fix Version: <input id="fixVersion" value="v0.1-spike" /></label>
+  <div>
+    <button id="checkGate">Check release gate (test 3/6 path)</button>
+    <button id="startAudit">Start audit (tests 7 + 9)</button>
+    <button id="getReport">Get audit report</button>
+    <button id="llmSmoke">LLM smoke test (test 6)</button>
+    <button id="graphSmoke">Graph smoke test (test 8)</button>
+    <button id="runMigrations">Run DB migrations (SHIP-17)</button>
+  </div>
+  <pre id="out">Results appear here.</pre>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>
