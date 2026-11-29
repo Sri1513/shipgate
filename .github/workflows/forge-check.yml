@@ -38,4 +38,6 @@ jobs:
           npm --prefix static/console ci
           npm --prefix static/console run build
           git diff --exit-code static/console/build
+      - name: Disable Forge analytics prompt (fresh runners have no saved setting)
+        run: npx @forge/cli@16.0.0 settings set usage-analytics false
       - run: npx @forge/cli@16.0.0 lint
