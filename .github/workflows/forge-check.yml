@@ -1,0 +1,41 @@
+# GitHub Actions — Forge checks (check-only, no deploy)
+# Save as .github/workflows/forge-check.yml in the shipgate repo.
+# Runs syntax checks + console build check + forge lint on every push to
+# the Phase 1 branch and on PRs to main. Deploy stays manual
+# (forge deploy from de-lab) until Phase 2 — nothing ships without review.
+# Requires repo secrets FORGE_EMAIL + FORGE_API_TOKEN: forge lint needs a
+# login (proven Nov 28 — it fails with "Not logged in" without them).
+# Note: the repo is JavaScript with no tsconfig, so there is no tsc
+# typecheck step — node --check covers syntax instead.
+
+name: Forge checks
+
+on:
+  push:
+    branches: ["friday/phase1-platform-spike", "main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci
+      - name: Syntax-check all app JS
+        run: |
+          for f in $(find src static/console/src -name '*.js'); do
+            node --check "$f" || exit 1
+          done
+      - name: Verify committed console build is current
+        run: |
+          npm --prefix static/console ci
+          npm --prefix static/console run build
+          git diff --exit-code static/console/build
+      - run: npx @forge/cli@16.0.0 lint
