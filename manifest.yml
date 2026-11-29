@@ -13,6 +13,42 @@ modules:
         - start-release-audit
         - get-audit-report
         - llm-smoke-test
+        - graph-smoke-test
+      skills:
+        - release-evidence-audit
+        - migration-and-runbook-check
+        - exception-and-signoff-gate
+  rovo:skill:
+    - key: release-evidence-audit
+      source:
+        dir: skills/release-evidence-audit
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+          - start-release-audit
+    - key: migration-and-runbook-check
+      source:
+        dir: skills/migration-and-runbook-check
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+    - key: exception-and-signoff-gate
+      source:
+        dir: skills/exception-and-signoff-gate
+      dependencies:
+        tools:
+          - check-release-gate
+          - get-audit-report
+  rovo:mcp:
+    - key: shipgate-mcp
+      name: ShipGate MCP
+      tools:
+        - check-release-gate
+        - start-release-audit
+        - get-audit-report
+        - llm-smoke-test
   sql:
     - key: shipgate-ledger
       engine: mysql
@@ -55,6 +91,11 @@ modules:
       name: LLM Smoke Test
       description: Spike-only test — asks Haiku for a one-line JSON reply.
       actionVerb: GET
+    - key: graph-smoke-test
+      function: graph-smoke-test-fn
+      name: Graph Smoke Test
+      description: Spike-only test — curated Teamwork Graph query for a user's assigned Jira work items.
+      actionVerb: GET
   consumer:
     - key: audit-orchestrator-consumer
       queue: audit-orchestrator
@@ -83,6 +124,8 @@ modules:
       handler: index.checkReleaseGate
     - key: llm-smoke-test-fn
       handler: index.llmSmokeTest
+    - key: graph-smoke-test-fn
+      handler: index.graphSmokeTest
     - key: audit-orchestrator-fn
       handler: index.auditOrchestrator
       timeoutSeconds: 300
@@ -113,6 +156,10 @@ permissions:
     - read:graph:team:atlassian
     - storage:app
 app:
+  rovo:
+    tag: shipgate
+    description: Evidence-grounded release readiness reviews for Jira Fix Versions.
+    keywords: ["release-readiness", "evidence-audit", "rollback", "jira"]
   runtime:
     name: nodejs24.x
     memoryMB: 256

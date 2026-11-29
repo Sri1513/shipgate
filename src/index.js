@@ -8,6 +8,7 @@ import { Queue } from '@forge/events';
 import { chat } from '@forge/llm';
 import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
+import api from '@forge/api';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -52,8 +53,59 @@ export async function llmSmokeTest() {
   });
   return { model: 'claude-haiku-5-5', response };
 }
-
-// --- Async consumer (test 9) + Forge SQL round-trip (test 7) ---
+// --- Teamwork Graph smoke test (test 8) ---
+// Curated queries (no registration needed). Two relationships, same user:
+// assigned (expected 0 — no SHIP issue has an assignee) and reported
+// (expected 25 rows, first page of 38). Raw Cypher at request time is
+// refused for new apps; a persisted customQuery (saved Cypher + queryKey)
+// is Sprint 3 (SHIP-26). Operation names are required by the API
+// (company_operation format). Backend-only: the same query from a Custom UI
+// frontend returns null team nodes with a teamsV2 403, while the backend
+// resolver returns real nodes (community-verified).
+export async function graphSmokeTest(payload) {
+  const userId =
+    payload?.userId || 'ari:cloud:identity::user/712020:3e7a2199-d63e-40de-9183-966e02af9931';
+  const fields = `edges {
+      node {
+        ... on JiraWorkItem {
+          id
+          key
+          summary
+          status {
+            name
+          }
+        }
+      }
+    }
+    pageInfo {
+      hasNextPage
+      endCursor
+    }`;
+  const assignedQuery = `query shipgate_assignedWork($userId: ID!) {
+    atlassianUserAssignedJiraWorkItems(userId: $userId, first: 25) {
+      ${fields}
+    }
+  }`;
+  const reportedQuery = `query shipgate_reportedWork($userId: ID!) {
+    atlassianUserReportedJiraWorkItems(userId: $userId, first: 25) {
+      ${fields}
+    }
+  }`;
+  const [assignedRes, reportedRes] = await Promise.all([
+    api.asUser().requestTeamworkGraph(assignedQuery, { userId }, 'shipgate_assignedWork'),
+    api.asUser().requestTeamworkGraph(reportedQuery, { userId }, 'shipgate_reportedWork'),
+  ]);
+  const assigned = await assignedRes.json();
+  const reported = await reportedRes.json();
+  console.log('graph-smoke-test assigned', JSON.stringify(assigned).slice(0, 1000));
+  console.log('graph-smoke-test reported', JSON.stringify(reported).slice(0, 1000));
+  return {
+    query: 'atlassianUserAssignedJiraWorkItems + atlassianUserReportedJiraWorkItems',
+    userId,
+    assigned,
+    reported,
+  };
+}
 
 export async function auditOrchestrator(event) {
   console.log('audit-orchestrator stub received', JSON.stringify(event));
@@ -90,4 +142,9 @@ resolver.define('getText', () => ({
   text: 'ShipGate Console — spike placeholder. The real console lands in Sprint 3 (SHIP-27).',
 }));
 
+resolver.define('checkGate', (req) => checkReleaseGate(req.payload));
+resolver.define('startAudit', (req) => startReleaseAudit(req.payload));
+resolver.define('getReport', (req) => getAuditReport(req.payload));
+resolver.define('llmSmokeTest', () => llmSmokeTest());
+resolver.define('graphSmokeTest', (req) => graphSmokeTest(req.payload));
 export const consoleResolver = resolver.getDefinitions();
