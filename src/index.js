@@ -9,6 +9,7 @@ import { chat } from '@forge/llm';
 import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
 import api from '@forge/api';
+import { runMigrations } from './storage/migrations.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -147,4 +148,5 @@ resolver.define('startAudit', (req) => startReleaseAudit(req.payload));
 resolver.define('getReport', (req) => getAuditReport(req.payload));
 resolver.define('llmSmokeTest', () => llmSmokeTest());
 resolver.define('graphSmokeTest', (req) => graphSmokeTest(req.payload));
+resolver.define('runMigrations', () => runMigrations());
 export const consoleResolver = resolver.getDefinitions();

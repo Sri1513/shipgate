@@ -33,3 +33,7 @@ document.getElementById('llmSmoke').addEventListener('click', async () => {
 document.getElementById('graphSmoke').addEventListener('click', async () => {
   show('graph-smoke-test …', await invoke('graphSmokeTest', {}));
 });
+
+document.getElementById('runMigrations').addEventListener('click', async () => {
+  show('run-migrations …', await invoke('runMigrations', {}));
+});
