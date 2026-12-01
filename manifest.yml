@@ -150,6 +150,7 @@ permissions:
     - read:confluence-content.all
     - read:confluence-space.summary
     - write:confluence-content
+    - search:confluence
     - read:graph:issue:jira
     - read:graph:page:confluence
     - read:graph:user:atlassian

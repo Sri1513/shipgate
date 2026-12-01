@@ -1,7 +1,11 @@
-// ShipGate — Phase 1 spike stubs (Task 2)
-// Every handler is a stub so the spike can verify the PLATFORM
+// ShipGate — Forge app (Phase 1 spike + Sprint 1).
+// Task 2 stubbed every handler so the spike could verify the PLATFORM
 // (deploy, install, Rovo, @forge/llm, Forge SQL, async consumer,
-// drift trigger) before the real pipeline lands in Sprint 2.
+// drift trigger). SHIP-18 made the audit path real: startReleaseAudit
+// creates the audit row, the consumer runs the Stage 1 crawler and
+// persists the [E#] evidence registry, getAuditReport reads it back.
+// checkReleaseGate is real since SHIP-19 (Stage 2 rules): it reads the
+// latest COMPLETE audit for the Fix Version plus its gate_results.
 // Language: JavaScript — the rovo-agent template scaffolded JS,
 // and its own guide says vanilla JS. TypeScript is a later call.
 import { Queue } from '@forge/events';
@@ -10,37 +14,88 @@ import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
 import api from '@forge/api';
 import { runMigrations } from './storage/migrations.js';
+import { createAudit, getAudit, updateAudit, addEvidenceItem, listEvidence, clearEvidence, listAuditsByFixVersion, listWaivers, addGateResult, listGateResults, clearGateResults } from './storage/dal.js';
+import { crawlFixVersion } from './crawler/crawlFixVersion.js';
+import { runRules } from './rules/ruleEngine.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
 // --- Rovo actions (shared with rovo:mcp later) ---
 
 export async function checkReleaseGate(payload) {
-  console.log('check-release-gate stub', JSON.stringify(payload));
+  const fixVersion = payload?.fixVersion || null;
+  if (!fixVersion) {
+    return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
+  }
+  const audits = await listAuditsByFixVersion(fixVersion, 1);
+  const audit = audits && audits[0];
+  if (!audit) {
+    return { verdict: 'UNKNOWN', reason: 'No audit found for that fixVersion.', fixVersion, blockers: [] };
+  }
+  if (audit.status !== 'COMPLETE') {
+    return { verdict: 'UNKNOWN', reason: `Latest audit ${audit.audit_id} is ${audit.status}.`, fixVersion, blockers: [] };
+  }
+  const checks = await listGateResults(audit.audit_id);
+  const blockers = checks
+    .filter((c) => c.verdict === 'BLOCKED')
+    .map((c) => ({
+      checkId: c.check_id,
+      reason: c.reason,
+      evidenceIds: JSON.parse(c.evidence_ids || '[]'),
+    }));
+  const unknowns = checks.filter((c) => c.verdict === 'UNKNOWN').length;
   return {
-    verdict: 'UNKNOWN',
-    reason: 'Spike stub — evidence ledger not built yet.',
-    fixVersion: payload?.fixVersion || null,
-    blockers: [],
+    verdict: audit.verdict || 'UNKNOWN',
+    reason:
+      audit.verdict === 'BLOCKED'
+        ? `${blockers.length} blocking check(s).`
+        : audit.verdict === 'UNKNOWN'
+          ? `${unknowns} check(s) could not be verified.`
+          : 'All Stage 2 checks passed.',
+    fixVersion,
+    audit_id: audit.audit_id,
+    blockers,
   };
 }
 
 export async function startReleaseAudit(payload) {
+  const fixVersion = payload?.fixVersion || null;
   const auditId = `spike-${Date.now()}`;
+  // Row first, so the Console can poll audits.status from t=0.
+  await createAudit({ auditId, fixVersion });
   const queue = new Queue({ key: AUDIT_QUEUE_KEY });
   const { jobId } = await queue.push({
-    body: { auditId, fixVersion: payload?.fixVersion || null },
+    body: { auditId, fixVersion, projectKey: payload?.projectKey || 'SHIP' },
   });
-  console.log(`start-release-audit stub: queued ${auditId} as job ${jobId}`);
+  console.log(`start-release-audit: queued ${auditId} as job ${jobId}`);
   return { audit_id: auditId, status: 'QUEUED', jobId };
 }
 
 export async function getAuditReport(payload) {
+  const auditId = payload?.auditId || null;
+  const audit = auditId ? await getAudit(auditId) : null;
+  if (!audit) {
+    return {
+      audit_id: auditId,
+      status: 'UNKNOWN',
+      verdict: 'UNKNOWN',
+      reason: 'No audit found for that id.',
+    };
+  }
+  const items = await listEvidence(auditId);
+  // listEvidence orders by evidence_id as text (E10 before E2);
+  // sort numerically for display.
+  items.sort((a, b) => Number(a.evidence_id.slice(1)) - Number(b.evidence_id.slice(1)));
+  const checks = await listGateResults(auditId);
   return {
-    audit_id: payload?.auditId || null,
-    status: 'UNKNOWN',
-    verdict: 'UNKNOWN',
-    reason: 'Spike stub — no audit has run yet.',
+    audit_id: audit.audit_id,
+    fix_version: audit.fix_version,
+    status: audit.status,
+    verdict: audit.verdict,
+    bundle_sha256: audit.bundle_sha256,
+    evidence_count: items.length,
+    evidence: items,
+    checks,
   };
 }
 
@@ -109,17 +164,42 @@ export async function graphSmokeTest(payload) {
 }
 
 export async function auditOrchestrator(event) {
-  console.log('audit-orchestrator stub received', JSON.stringify(event));
   const body = event?.body || {};
-  await sql.executeDDL(
-    'CREATE TABLE IF NOT EXISTS spike_check (id VARCHAR(64), note VARCHAR(256))'
-  );
-  await sql.executeRaw(
-    `INSERT INTO spike_check (id, note) VALUES ('${body.auditId || 'unknown'}', 'spike round-trip')`
-  );
-  const result = await sql.executeRaw('SELECT * FROM spike_check');
-  console.log('spike_check rows:', JSON.stringify(result.rows));
-  return { ok: true, auditId: body.auditId || null, rows: result.rows };
+  const { auditId, fixVersion, projectKey } = body;
+  console.log('audit-orchestrator received', JSON.stringify(body));
+  const existing = auditId ? await getAudit(auditId) : null;
+  if (existing && existing.status === 'COMPLETE') {
+    // Idempotent: a retried event for a finished audit is a no-op.
+    console.log(`audit ${auditId} already COMPLETE — skipping re-crawl`);
+    return { ok: true, auditId, skipped: true };
+  }
+  try {
+    if (!existing) await createAudit({ auditId, fixVersion });
+    await updateAudit(auditId, { status: 'RUNNING' });
+    const result = await crawlFixVersion({ fixVersion, projectKey });
+    // Clear first so a retried partial run cannot double-insert.
+    await clearEvidence(auditId);
+    for (const item of result.items) {
+      await addEvidenceItem({ auditId, ...item });
+    }
+    // Stage 2 (SHIP-19): deterministic rules run on the in-memory
+    // items (which carry the hashed `content` — assignee, priority,
+    // fixVersions). One gate_results row per rule; the overall verdict
+    // is stamped on the audit. clearGateResults keeps retries safe.
+    const waivers = await listWaivers(auditId);
+    const { results, verdict } = runRules(result.items, { fixVersion, waivers });
+    await clearGateResults(auditId);
+    for (const r of results) {
+      await addGateResult({ auditId, ...r });
+    }
+    await updateAudit(auditId, { status: 'COMPLETE', bundle_sha256: result.bundleSha256, verdict });
+    console.log(`audit ${auditId} COMPLETE: ${result.items.length} evidence items, bundle ${result.bundleSha256}, verdict ${verdict}`);
+    return { ok: true, auditId, items: result.items.length, bundleSha256: result.bundleSha256, verdict, truncated: result.truncated };
+  } catch (error) {
+    console.error(`audit ${auditId} FAILED:`, error);
+    await updateAudit(auditId, { status: 'FAILED' });
+    throw error;
+  }
 }
 
 // --- Drift trigger (test 10) ---
