@@ -17,6 +17,8 @@ import { runMigrations } from './storage/migrations.js';
 import { createAudit, getAudit, updateAudit, addEvidenceItem, listEvidence, clearEvidence, listAuditsByFixVersion, listWaivers, addGateResult, listGateResults, clearGateResults } from './storage/dal.js';
 import { crawlFixVersion } from './crawler/crawlFixVersion.js';
 import { runRules } from './rules/ruleEngine.js';
+import { listAgents } from './agents/agentRegistry.js';
+import { getAgentConfig, setAgentConfig } from './agents/agentConfig.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -229,4 +231,9 @@ resolver.define('getReport', (req) => getAuditReport(req.payload));
 resolver.define('llmSmokeTest', () => llmSmokeTest());
 resolver.define('graphSmokeTest', (req) => graphSmokeTest(req.payload));
 resolver.define('runMigrations', () => runMigrations());
+resolver.define('getAgents', async () => {
+  const config = await getAgentConfig();
+  return { agents: listAgents(), config };
+});
+resolver.define('setAgentConfig', async (req) => setAgentConfig(req.payload || {}));
 export const consoleResolver = resolver.getDefinitions();
