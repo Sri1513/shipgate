@@ -2,6 +2,7 @@ import { invoke } from '@forge/bridge';
 
 const out = document.getElementById('out');
 const fixVersionInput = document.getElementById('fixVersion');
+const projectKeyInput = document.getElementById('projectKey');
 let lastAuditId = null;
 
 function show(label, value) {
@@ -12,12 +13,16 @@ function fixVersion() {
   return fixVersionInput.value.trim() || 'v0.1-spike';
 }
 
+function projectKey() {
+  return projectKeyInput.value.trim() || 'SHIP';
+}
+
 document.getElementById('checkGate').addEventListener('click', async () => {
   show('check-release-gate …', await invoke('checkGate', { fixVersion: fixVersion() }));
 });
 
 document.getElementById('startAudit').addEventListener('click', async () => {
-  const r = await invoke('startAudit', { fixVersion: fixVersion() });
+  const r = await invoke('startAudit', { fixVersion: fixVersion(), projectKey: projectKey() });
   lastAuditId = r.audit_id;
   show('start-release-audit …', r);
 });
