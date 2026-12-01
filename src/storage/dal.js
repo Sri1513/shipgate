@@ -90,13 +90,14 @@ export async function getLatestAuditByBundle(bundleSha256) {
 // --- evidence_items ---
 // kind: ISSUE | PAGE | PR | TEST | RUNBOOK. evidence_id is the [E#]
 // label (E1, E2, ...); sha256 is the content hash of the captured item.
-export async function addEvidenceItem({ auditId, evidenceId, kind, sourceAri = null, summary = null, sha256 }) {
+export async function addEvidenceItem({ auditId, evidenceId, kind, sourceAri = null, summary = null, rawExcerpt = null, sha256 }) {
   return insert('evidence_items', {
     audit_id: auditId,
     evidence_id: evidenceId,
     kind,
     source_ari: sourceAri,
     summary,
+    raw_excerpt: rawExcerpt,
     sha256,
   });
 }
@@ -114,6 +115,15 @@ export async function getEvidenceItem(auditId, evidenceId) {
       `AND \`evidence_id\` = ${esc(evidenceId)}`
   );
   return rows[0] || null;
+}
+
+// Deletes an audit's evidence rows so a retried consumer run can
+// re-crawl without double-inserting on the (audit_id, evidence_id)
+// primary key. Called after the COMPLETE guard, before inserting.
+export async function clearEvidence(auditId) {
+  await sql.executeRaw(
+    `DELETE FROM \`evidence_items\` WHERE \`audit_id\` = ${esc(auditId)}`
+  );
 }
 
 // --- gate_results ---
@@ -137,6 +147,15 @@ export async function listGateResults(auditId) {
   );
 }
 
+// Deletes an audit's gate rows so a retried consumer run can re-run
+// the rules without double-inserting on the (audit_id, check_id)
+// primary key. Mirrors clearEvidence.
+export async function clearGateResults(auditId) {
+  await sql.executeRaw(
+    `DELETE FROM \`gate_results\` WHERE \`audit_id\` = ${esc(auditId)}`
+  );
+}
+
 // --- waivers ---
 // A CONDITIONAL verdict names an approver + compensating control +
 // future expiry. The nightly job (expireWaivers) flips lapsed rows
@@ -157,6 +176,16 @@ export async function listActiveWaivers(auditId) {
   return select(
     `SELECT * FROM \`waivers\` WHERE \`audit_id\` = ${esc(auditId)} ` +
       `AND \`status\` = 'ACTIVE' AND \`expires_at\` > NOW() ORDER BY \`created_at\``
+  );
+}
+
+// All waivers for an audit, any status/expiry. Stage 2's R6 needs the
+// expired-but-still-ACTIVE ones too — listActiveWaivers filters those
+// out, so the rule engine reads through this one instead.
+export async function listWaivers(auditId) {
+  return select(
+    `SELECT * FROM \`waivers\` WHERE \`audit_id\` = ${esc(auditId)} ` +
+      `ORDER BY \`created_at\``
   );
 }
 

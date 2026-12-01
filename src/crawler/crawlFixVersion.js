@@ -1,0 +1,351 @@
+// ShipGate — bounded async crawler, Stage 1 (SHIP-18).
+// Gathers the evidence for one Fix Version: Jira issues (depth <=2
+// via issue links) + Confluence pages, all reads via api.asApp().
+// asApp, not asUser: the consumer runs with no user context, and
+// asUser() fails there with 401 AUTH_TYPE_UNAVAILABLE (proven live
+// Nov 28). The app's own scopes govern what it can read.
+// Caps are hard stops: <=150 work items, <=25 Confluence pages.
+// Writes nothing itself — the caller (auditOrchestrator) persists the
+// items through the DAL and stamps the bundle hash on the audit.
+//
+// Discovery:
+// - Jira: JQL `project = <key> AND fixVersion = "<version>"`, paged.
+//   Level 1 = issues carrying the version; level 2 = issues linked
+//   from level 1 (outward + inward links). Links of level-2 issues
+//   are NOT followed.
+// - Confluence: CQL `type=page AND space=<spaceKey>` (defaults to the
+//   project key — SHIP project and SHIP space share the key), PLUS
+//   pages explicitly linked from level-1 issues via Jira remotelinks
+//   (fetched by page id, merged after the space results, deduped).
+//
+// Stage 1 patch (Nov 30, Gemini review — verified against the code):
+// - Jira fields expanded for Stage 2 (SHIP-19): assignee, priority,
+//   labels, components, fixVersions, updated. They ride in the item
+//   `content` (hashed) for the in-consumer rule engine; the stored
+//   `rawExcerpt` carries the full normalized text (cap 6000 chars).
+// - `rawExcerpt` on every item: the full chunk text Stage 2 rules,
+//   the Stage 4 quote check, the Forensic Trace drawer and
+//   inspect_evidence_item read. The 500-char summary stays a label.
+// - HTML entities are decoded in htmlToText (evidence.js), so a quote
+//   the LLM writes with "&" matches stored text (no "&amp;" mismatch).
+// - QA timestamps (qa_verified_at / last_commit_at, PAY-418) are NOT
+//   standard Jira fields: the SHIP-20 seeder sets the convention
+//   (dated lines in the description); the rules parse them there.
+import api, { route } from '@forge/api';
+import {
+  adfToText,
+  canonical,
+  decodeEntities,
+  excerpt,
+  hashItem,
+  htmlToText,
+  sha256Hex,
+  splitPageByHeading,
+  truncate,
+} from './evidence.js';
+
+const MAX_ISSUES = 150;
+const MAX_PAGES = 25;
+const PAGE_SIZE = 100;
+
+// Stage 2 needs these; the original six fields could not answer
+// "who owns it?" (assignee), "is a P0 open?" (priority), "which
+// version is the linked ticket in?" (fixVersions) or "when did it
+// last change?" (updated). labels/components feed Loop 3 rules.
+const JIRA_FIELDS = [
+  'key', 'summary', 'description', 'comment', 'issuelinks', 'status',
+  'assignee', 'priority', 'labels', 'components', 'fixVersions', 'updated',
+];
+
+async function searchJira(jql, nextPageToken) {
+  // GET /rest/api/3/search is GONE (HTTP 410) — Atlassian replaced it
+  // with POST /rest/api/3/search/jql (JSON body, token pagination).
+  const body = {
+    jql,
+    fields: JIRA_FIELDS,
+    maxResults: PAGE_SIZE,
+  };
+  if (nextPageToken) body.nextPageToken = nextPageToken;
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`Jira search failed: HTTP ${res.status}`);
+  return res.json();
+}
+
+async function getJiraIssue(key) {
+  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${key}`, {
+    query: { fields: JIRA_FIELDS.join(',') },
+  });
+  if (!res.ok) throw new Error(`Jira issue ${key} failed: HTTP ${res.status}`);
+  return res.json();
+}
+
+// Remote links on one issue: the exact Confluence pages a human
+// explicitly attached to that ticket. Per-issue failure is tolerated
+// (log + empty) — a missing remotelink must never fail the audit.
+async function getRemoteLinks(key) {
+  try {
+    const res = await api.asApp().requestJira(route`/rest/api/3/issue/${key}/remotelink`, {});
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data || []).map((l) => ({
+      title: (l.object && l.object.title) || null,
+      url: (l.object && l.object.url) || null,
+    })).filter((l) => l.url);
+  } catch (error) {
+    console.log(`remotelink ${key} skipped: ${error.message}`);
+    return [];
+  }
+}
+
+// Confluence page id from a remotelink URL. Only numeric-id forms
+// resolve (/pages/<id>/, ?pageId=<id>); /display/SPACE/title links
+// carry no id and are recorded on the issue but not fetched.
+function pageIdFromUrl(url) {
+  const m = String(url || '').match(/\/pages\/(\d+)(?:\/|$|\?)/) ||
+    String(url || '').match(/[?&]pageId=(\d+)/);
+  return m ? m[1] : null;
+}
+
+async function searchConfluencePages(spaceKey) {
+  // The query: option is sent UNENCODED by the Forge proxy, and the raw
+  // spaces in CQL break the request (HTTP 400). Inline the query string
+  // in the route instead — the route tag encodeURIComponent()s it.
+  const cql = `type=page AND space=${spaceKey}`;
+  // expand=body.storage: the search endpoint returns each page WITH its
+  // body, so no per-page /content/{id} fetch is needed (that endpoint
+  // 401s under asApp; the search endpoint does not).
+  const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
+  if (!res.ok) throw new Error(`Confluence search failed: HTTP ${res.status}`);
+  return res.json();
+}
+
+// Pages from remotelinks, fetched by id. Best-effort: if the id-based
+// CQL form ever fails, log and return [] — the space fallback still
+// covers same-space pages, and the audit must not fail on a bonus.
+async function searchConfluencePagesByIds(ids) {
+  if (!ids || ids.length === 0) return { results: [] };
+  const cql = `type=page AND id in (${ids.join(',')})`;
+  try {
+    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
+    if (!res.ok) {
+      console.log(`confluence id-search failed: HTTP ${res.status} — skipping remotelink pages`);
+      return { results: [] };
+    }
+    return res.json();
+  } catch (error) {
+    console.log(`confluence id-search skipped: ${error.message}`);
+    return { results: [] };
+  }
+}
+
+// One ISSUE item + one COMMENT item per comment, in Jira order.
+// Structured fields ride in `content` (hashed) for the in-consumer
+// Stage 2 rules; `rawExcerpt` is the full normalized text stored
+// in Forge SQL for later readers (drawer, verifier, MCP tool).
+function issueToItems(issue, remoteLinks) {
+  const items = [];
+  const fields = issue.fields || {};
+  const status = fields.status ? fields.status.name : null;
+  const descriptionText = adfToText(fields.description);
+  items.push({
+    kind: 'ISSUE',
+    sourceAri: issue.self || null,
+    summary: truncate(`${issue.key}: ${fields.summary || ''}`),
+    rawExcerpt: excerpt(`${issue.key}: ${fields.summary || ''}\n${descriptionText}`),
+    content: {
+      kind: 'ISSUE',
+      key: issue.key,
+      summary: fields.summary || '',
+      status,
+      description: descriptionText,
+      assignee: fields.assignee
+        ? { accountId: fields.assignee.accountId, displayName: fields.assignee.displayName }
+        : null,
+      priority: fields.priority ? fields.priority.name : null,
+      labels: fields.labels || [],
+      components: (fields.components || []).map((c) => c.name),
+      fixVersions: (fields.fixVersions || []).map((v) => v.name),
+      updated: fields.updated || null,
+      remoteLinks: remoteLinks || [],
+    },
+  });
+  const comments = (fields.comment && fields.comment.comments) || [];
+  for (const comment of comments) {
+    const author = comment.author ? comment.author.displayName : 'unknown';
+    const body = adfToText(comment.body);
+    items.push({
+      kind: 'COMMENT',
+      sourceAri: issue.self || null,
+      summary: truncate(`${issue.key} comment by ${author}: ${body}`),
+      rawExcerpt: excerpt(body),
+      content: {
+        kind: 'COMMENT',
+        key: issue.key,
+        commentId: comment.id,
+        author,
+        body,
+      },
+    });
+  }
+  return items;
+}
+
+// One PAGE_SECTION item per heading section (or one PAGE item when
+// the page has no headings). Page titles and headings come back from
+// Confluence HTML-escaped ("QA &amp; Stress-Test Checklist"), so they
+// are decoded here too — the summary is what the report and the
+// Forensic Trace drawer show.
+function pageToItems(page, storageHtml, viaRemotelink) {
+  const sections = splitPageByHeading(storageHtml);
+  const title = decodeEntities(page.title || '');
+  return sections.map((section) => {
+    const text = htmlToText(section.html);
+    const heading = section.heading ? decodeEntities(section.heading) : null;
+    const isWhole = heading === null;
+    return {
+      kind: isWhole ? 'PAGE' : 'PAGE_SECTION',
+      sourceAri: (page._links && page._links.self) || null,
+      summary: truncate(`${title}${heading ? ` — ${heading}` : ''}: ${text}`),
+      rawExcerpt: excerpt(text),
+      content: {
+        kind: isWhole ? 'PAGE' : 'PAGE_SECTION',
+        pageId: page.id,
+        title,
+        heading,
+        text,
+        viaRemotelink: !!viaRemotelink,
+      },
+    };
+  });
+}
+
+export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', confluenceSpaceKey = null }) {
+  const spaceKey = confluenceSpaceKey || projectKey;
+  const rawItems = [];
+  let truncated = false;
+
+  // --- Level 1: issues carrying the Fix Version (paged, cap 150) ---
+  const jql = `project = ${projectKey} AND fixVersion = "${fixVersion}" ORDER BY key ASC`;
+  // Token pagination (the /search/jql endpoint returns no total).
+  let nextPageToken = null;
+  let isLast = false;
+  const level1 = [];
+  while (level1.length < MAX_ISSUES && !isLast) {
+    const page = await searchJira(jql, nextPageToken);
+    const found = page.issues || [];
+    for (const issue of found) {
+      if (level1.length >= MAX_ISSUES) break;
+      level1.push(issue);
+    }
+    if (found.length === 0) break;
+    isLast = page.isLast === true;
+    nextPageToken = page.nextPageToken || null;
+    if (!isLast && !nextPageToken) break; // cannot page further
+  }
+  if (!isLast) truncated = true;
+
+  // --- Level 2: issues linked from level 1 (cap 150 total) ---
+  const seen = new Set(level1.map((i) => i.key));
+  const linkedKeys = [];
+  for (const issue of level1) {
+    for (const link of (issue.fields && issue.fields.issuelinks) || []) {
+      const other = link.outwardIssue || link.inwardIssue;
+      if (other && other.key && !seen.has(other.key)) {
+        seen.add(other.key);
+        linkedKeys.push(other.key);
+      }
+    }
+  }
+  const level2 = [];
+  for (const key of linkedKeys) {
+    if (level1.length + level2.length >= MAX_ISSUES) {
+      truncated = true;
+      break;
+    }
+    level2.push(await getJiraIssue(key));
+  }
+
+  // --- Remote links: Confluence pages explicitly attached to level-1 issues ---
+  // Level-1 only (bounds the extra calls). The page ids feed one id-based
+  // CQL search below; title-only /display/ links are recorded on the
+  // issue but cannot be fetched by id.
+  const remoteLinksByKey = {};
+  const linkedPageIds = new Set();
+  for (const issue of level1) {
+    const links = await getRemoteLinks(issue.key);
+    remoteLinksByKey[issue.key] = links;
+    for (const link of links) {
+      const pageId = pageIdFromUrl(link.url);
+      if (pageId) linkedPageIds.add(pageId);
+    }
+  }
+
+  for (const issue of [...level1, ...level2]) {
+    rawItems.push(...issueToItems(issue, remoteLinksByKey[issue.key] || []));
+  }
+  const issueCount = level1.length + level2.length;
+
+  // --- Confluence pages in the space (cap 25) ---
+  const search = await searchConfluencePages(spaceKey);
+  const pages = (search.results || []).slice(0, MAX_PAGES);
+  if ((search.results || []).length > MAX_PAGES) truncated = true;
+  const seenPageIds = new Set(pages.map((p) => String(p.id)));
+  let pageCount = 0;
+  for (const page of pages) {
+    // Body rides along in the search response (expand=body.storage).
+    const storageHtml =
+      (page.body && page.body.storage && page.body.storage.value) || '';
+    rawItems.push(...pageToItems(page, storageHtml, false));
+    pageCount += 1;
+  }
+
+  // --- Remotelink pages outside the space results (cap 25 total) ---
+  const extraIds = [...linkedPageIds].filter((id) => !seenPageIds.has(String(id)));
+  if (extraIds.length > 0 && pageCount < MAX_PAGES) {
+    const slots = MAX_PAGES - pageCount;
+    if (extraIds.length > slots) truncated = true;
+    const extra = await searchConfluencePagesByIds(extraIds.slice(0, slots));
+    for (const page of extra.results || []) {
+      if (seenPageIds.has(String(page.id))) continue;
+      seenPageIds.add(String(page.id));
+      const storageHtml =
+        (page.body && page.body.storage && page.body.storage.value) || '';
+      rawItems.push(...pageToItems(page, storageHtml, true));
+      pageCount += 1;
+    }
+  }
+
+  // --- [E#] labels + hashes, then the bundle hash ---
+  // `content` rides along in-memory only (never persisted): the Stage 2
+  // rule engine reads the structured fields (assignee, priority,
+  // fixVersions) from it. The DAL ignores the extra key.
+  const items = rawItems.map((raw, i) => {
+    const evidenceId = `E${i + 1}`;
+    return {
+      evidenceId,
+      kind: raw.kind,
+      sourceAri: raw.sourceAri,
+      summary: raw.summary,
+      rawExcerpt: raw.rawExcerpt || '',
+      sha256: hashItem(raw.content),
+      content: raw.content,
+    };
+  });
+  const bundleSha256 = sha256Hex(
+    canonical(items.map((it) => it.sha256).sort())
+  );
+
+  console.log(
+    `crawl ${fixVersion}: ${issueCount} issues, ${pageCount} pages (${extraIds.length} via remotelink), ${items.length} evidence items, truncated=${truncated}`
+  );
+  return {
+    items,
+    counts: { issues: issueCount, pages: pageCount, items: items.length },
+    bundleSha256,
+    truncated,
+  };
+}
