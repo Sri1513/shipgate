@@ -241,7 +241,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
       if (level1.length >= MAX_ISSUES) break;
       level1.push(issue);
     }
-    if (found.length === 0) break;
+    if (found.length === 0) { isLast = true; break; } // empty page = no more results
     isLast = page.isLast === true;
     nextPageToken = page.nextPageToken || null;
     if (!isLast && !nextPageToken) break; // cannot page further
@@ -320,9 +320,6 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   }
 
   // --- [E#] labels + hashes, then the bundle hash ---
-  // `content` rides along in-memory only (never persisted): the Stage 2
-  // rule engine reads the structured fields (assignee, priority,
-  // fixVersions) from it. The DAL ignores the extra key.
   const items = rawItems.map((raw, i) => {
     const evidenceId = `E${i + 1}`;
     return {
@@ -332,7 +329,6 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
       summary: raw.summary,
       rawExcerpt: raw.rawExcerpt || '',
       sha256: hashItem(raw.content),
-      content: raw.content,
     };
   });
   const bundleSha256 = sha256Hex(
