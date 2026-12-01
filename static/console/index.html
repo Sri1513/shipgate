@@ -22,6 +22,12 @@
     <button id="graphSmoke">Graph smoke test (test 8)</button>
     <button id="runMigrations">Run DB migrations (SHIP-17)</button>
   </div>
+  <h3>Agent switcher (SHIP-39)</h3>
+  <p>Plug-and-play: every agent calls the same Forge actions. Switch the active agent here; Rovo unlocks when Rovo Chat appears on the site.</p>
+  <label>Agent: <select id="agentSelect"></select></label>
+  <label><input type="checkbox" id="rovoAvailable" /> Rovo Chat is now available</label>
+  <button id="switchAgent">Switch agent</button>
+  <span id="agentStatus"></span>
   <pre id="out">Results appear here.</pre>
   <script type="module" src="/src/main.js"></script>
 </body>

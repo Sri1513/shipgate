@@ -42,3 +42,31 @@ document.getElementById('graphSmoke').addEventListener('click', async () => {
 document.getElementById('runMigrations').addEventListener('click', async () => {
   show('run-migrations …', await invoke('runMigrations', {}));
 });
+
+// --- Agent switcher (SHIP-39) ---
+const agentSelect = document.getElementById('agentSelect');
+const agentStatus = document.getElementById('agentStatus');
+const rovoAvailableInput = document.getElementById('rovoAvailable');
+
+async function loadAgents() {
+  const r = await invoke('getAgents', {});
+  agentSelect.innerHTML = '';
+  for (const a of r.agents) {
+    const opt = document.createElement('option');
+    opt.value = a.key;
+    opt.textContent = `${a.label} (${a.status})`;
+    opt.disabled = a.key === 'rovo' && !r.config.rovoAvailable;
+    agentSelect.appendChild(opt);
+  }
+  agentSelect.value = r.config.activeAgent;
+  rovoAvailableInput.checked = !!r.config.rovoAvailable;
+  agentStatus.textContent = `Active agent: ${r.config.activeAgent} · Rovo available: ${r.config.rovoAvailable ? 'yes' : 'no'}`;
+}
+
+document.getElementById('switchAgent').addEventListener('click', async () => {
+  const r = await invoke('setAgentConfig', { activeAgent: agentSelect.value, rovoAvailable: rovoAvailableInput.checked });
+  show('set-agent-config …', r);
+  await loadAgents();
+});
+
+loadAgents();
