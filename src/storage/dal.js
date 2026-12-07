@@ -78,10 +78,15 @@ export async function listAuditsByFixVersion(fixVersion, limit = 10) {
 }
 
 // Cache-first check (Stage 3 circuit-breaker): a repeat audit of the
-// same evidence bundle returns the stored audit at $0 LLM cost.
-export async function getLatestAuditByBundle(bundleSha256) {
+// same evidence bundle returns the stored COMPLETE audit at $0 LLM cost.
+// When called inside an in-flight audit, pass excludeAuditId so the
+// current RUNNING row never matches itself.
+export async function getLatestAuditByBundle(bundleSha256, excludeAuditId = null) {
+  if (!bundleSha256) return null;
+  const excludeClause = excludeAuditId ? `AND \`audit_id\` != ${esc(excludeAuditId)} ` : '';
   const rows = await select(
     `SELECT * FROM \`audits\` WHERE \`bundle_sha256\` = ${esc(bundleSha256)} ` +
+      `AND \`status\` = 'COMPLETE' ${excludeClause}` +
       `ORDER BY \`created_at\` DESC LIMIT 1`
   );
   return rows[0] || null;
@@ -129,12 +134,20 @@ export async function clearEvidence(auditId) {
 // --- gate_results ---
 // One row per deterministic/LLM check. verdict: READY | BLOCKED |
 // CONDITIONAL | UNKNOWN. evidence_ids is a JSON array of [E#] labels.
+// reason is stored in VARCHAR(1024); truncate safely to <= 1000 chars so
+// long LLM explanations plus forensic verification tags never fail INSERT.
 export async function addGateResult({ auditId, checkId, verdict, reason = null, ownerAccountId = null, evidenceIds = [] }) {
+  const safeReason =
+    reason === null || reason === undefined
+      ? null
+      : String(reason).length > 1000
+        ? `${String(reason).slice(0, 999)}…`
+        : String(reason);
   return insert('gate_results', {
     audit_id: auditId,
     check_id: checkId,
     verdict,
-    reason,
+    reason: safeReason,
     owner_account_id: ownerAccountId,
     evidence_ids: JSON.stringify(evidenceIds),
   });
