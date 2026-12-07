@@ -64,6 +64,11 @@ modules:
           type: string
           required: true
           description: The Fix Version to audit, e.g. v2.4.0.
+        projectKey:
+          title: Project Key
+          type: string
+          required: false
+          description: Optional Jira project key and Confluence space key (e.g. PAY or SHIP). Inferred automatically for Payments versions if omitted.
     - key: get-audit-report
       function: get-audit-report-fn
       name: Get Audit Report

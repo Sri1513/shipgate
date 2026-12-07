@@ -14,13 +14,45 @@ import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
 import api from '@forge/api';
 import { runMigrations } from './storage/migrations.js';
-import { createAudit, getAudit, updateAudit, addEvidenceItem, listEvidence, clearEvidence, listAuditsByFixVersion, listWaivers, addGateResult, listGateResults, clearGateResults } from './storage/dal.js';
+import {
+  createAudit,
+  getAudit,
+  updateAudit,
+  addEvidenceItem,
+  listEvidence,
+  clearEvidence,
+  listAuditsByFixVersion,
+  listWaivers,
+  addGateResult,
+  listGateResults,
+  clearGateResults,
+  expireWaivers as expireLapsedWaivers,
+} from './storage/dal.js';
 import { crawlFixVersion } from './crawler/crawlFixVersion.js';
 import { runRules } from './rules/ruleEngine.js';
+import { runLlmStage } from './llm/llmStage.js';
+import {
+  applyMechanicalOverride,
+  computeCombinedVerdict,
+  verifyLlmClaims,
+} from './verifier/forensicVerifier.js';
 import { listAgents } from './agents/agentRegistry.js';
 import { getAgentConfig, setAgentConfig } from './agents/agentConfig.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
+
+// Infer projectKey when a caller (such as Rovo Chat or an MCP client) passes
+// only fixVersion. Prevents "Payments API v2.4.0" from defaulting to SHIP.
+function inferProjectKey(fixVersion, explicitProjectKey) {
+  if (explicitProjectKey && String(explicitProjectKey).trim()) {
+    return String(explicitProjectKey).trim();
+  }
+  const fv = String(fixVersion || '').trim();
+  if (/^(payments|pay)\b/i.test(fv)) {
+    return 'PAY';
+  }
+  return 'SHIP';
+}
 
 // --- Rovo actions (shared with rovo:mcp later) ---
 
@@ -53,7 +85,7 @@ export async function checkReleaseGate(payload) {
         ? `${blockers.length} blocking check(s).`
         : audit.verdict === 'UNKNOWN'
           ? `${unknowns} check(s) could not be verified.`
-          : 'All Stage 2 checks passed.',
+          : 'All Stage 2 & Stage 4 checks passed.',
     fixVersion,
     audit_id: audit.audit_id,
     blockers,
@@ -62,15 +94,16 @@ export async function checkReleaseGate(payload) {
 
 export async function startReleaseAudit(payload) {
   const fixVersion = payload?.fixVersion || null;
+  const projectKey = inferProjectKey(fixVersion, payload?.projectKey);
   const auditId = `spike-${Date.now()}`;
   // Row first, so the Console can poll audits.status from t=0.
   await createAudit({ auditId, fixVersion });
   const queue = new Queue({ key: AUDIT_QUEUE_KEY });
   const { jobId } = await queue.push({
-    body: { auditId, fixVersion, projectKey: payload?.projectKey || 'SHIP' },
+    body: { auditId, fixVersion, projectKey },
   });
-  console.log(`start-release-audit: queued ${auditId} as job ${jobId}`);
-  return { audit_id: auditId, status: 'QUEUED', jobId };
+  console.log(`start-release-audit: queued ${auditId} (project ${projectKey}) as job ${jobId}`);
+  return { audit_id: auditId, projectKey, status: 'QUEUED', jobId };
 }
 
 export async function getAuditReport(payload) {
@@ -184,19 +217,50 @@ export async function auditOrchestrator(event) {
     for (const item of result.items) {
       await addEvidenceItem({ auditId, ...item });
     }
-    // Stage 2 (SHIP-19): deterministic rules run on the in-memory
-    // items (which carry the hashed `content` — assignee, priority,
-    // fixVersions). One gate_results row per rule; the overall verdict
-    // is stamped on the audit. clearGateResults keeps retries safe.
+
+    // Stage 2 (SHIP-19): deterministic rules run on the in-memory items
+    // (which carry the hashed `content` — assignee, priority, fixVersions).
     const waivers = await listWaivers(auditId);
-    const { results, verdict } = runRules(result.items, { fixVersion, waivers });
+    const { results: stage2Results } = runRules(result.items, { fixVersion, waivers });
+
+    // Stage 3 (SHIP-21): @forge/llm semantic checks with bundle_sha256 cache
+    // and hard 2-call circuit-breaker.
+    const llmResult = await runLlmStage({
+      auditId,
+      fixVersion,
+      bundleSha256: result.bundleSha256,
+      items: result.items,
+      stage2Results,
+      chatFn: chat,
+    });
+
+    // Stage 4 (SHIP-22): fail-closed forensic verification (ID check, prompt
+    // injection firewall, exact quote substring check, mechanical override).
+    const verifiedChecks = llmResult.cached
+      ? applyMechanicalOverride(stage2Results, llmResult.rawChecks)
+      : verifyLlmClaims(llmResult.rawChecks, result.items, stage2Results).verifiedChecks;
+
+    const allResults = [...stage2Results, ...verifiedChecks];
+    const verdict = computeCombinedVerdict(allResults);
+
     await clearGateResults(auditId);
-    for (const r of results) {
+    for (const r of allResults) {
       await addGateResult({ auditId, ...r });
     }
     await updateAudit(auditId, { status: 'COMPLETE', bundle_sha256: result.bundleSha256, verdict });
-    console.log(`audit ${auditId} COMPLETE: ${result.items.length} evidence items, bundle ${result.bundleSha256}, verdict ${verdict}`);
-    return { ok: true, auditId, items: result.items.length, bundleSha256: result.bundleSha256, verdict, truncated: result.truncated };
+    console.log(
+      `audit ${auditId} COMPLETE: ${result.items.length} evidence items, bundle ${result.bundleSha256}, verdict ${verdict}, llmCalls=${llmResult.llmCalls}, cached=${llmResult.cached}`
+    );
+    return {
+      ok: true,
+      auditId,
+      items: result.items.length,
+      bundleSha256: result.bundleSha256,
+      verdict,
+      llmCalls: llmResult.llmCalls,
+      cached: llmResult.cached,
+      truncated: result.truncated,
+    };
   } catch (error) {
     console.error(`audit ${auditId} FAILED:`, error);
     await updateAudit(auditId, { status: 'FAILED' });
@@ -214,8 +278,9 @@ export async function driftRecheck(event) {
 // --- Nightly waiver expiry (scheduled trigger) ---
 
 export async function expireWaivers() {
-  console.log('expire-waivers stub — nightly job ran');
-  return { ok: true };
+  const res = await expireLapsedWaivers();
+  console.log(`expire-waivers: marked ${res.expired} lapsed waiver(s) EXPIRED`);
+  return { ok: true, ...res };
 }
 
 // --- Console resolver (jira:projectPage) ---
