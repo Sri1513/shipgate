@@ -5,6 +5,9 @@
   "main": "index.js",
   "private": true,
   "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
   "dependencies": {
     "@forge/api": "^8.5.1",
     "@forge/events": "^3.0.11",
