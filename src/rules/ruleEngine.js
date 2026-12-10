@@ -52,13 +52,24 @@ function parseDate(text, re) {
 }
 
 function issueItems(items) {
-  return items.filter((it) => it.kind === 'ISSUE' && it.content);
+  return (items || []).filter((it) => it && it.kind === 'ISSUE' && it.content && typeof it.content === 'object');
 }
 
 function pageItems(items) {
-  return items.filter(
-    (it) => (it.kind === 'PAGE' || it.kind === 'PAGE_SECTION') && it.content
+  return (items || []).filter(
+    (it) => it && (it.kind === 'PAGE' || it.kind === 'PAGE_SECTION') && it.content && typeof it.content === 'object'
   );
+}
+
+// R-REG-2 fail-closed guard: detect crawled items whose structured `content`
+// field was stripped or missing (as happened in the SHIP-20 regression).
+// Returning the affected [E#] IDs lets the rules fail closed to UNKNOWN
+// instead of silently returning vacuous READY.
+function findMissingContentIds(items, kinds) {
+  const kindSet = new Set(kinds);
+  return (items || [])
+    .filter((it) => it && kindSet.has(it.kind) && (!it.content || typeof it.content !== 'object'))
+    .map((it) => it.evidenceId || it.evidence_id || 'UNKNOWN');
 }
 
 function result(checkId, verdict, reason, evidenceIds, ownerAccountId = null) {
@@ -67,7 +78,25 @@ function result(checkId, verdict, reason, evidenceIds, ownerAccountId = null) {
 
 // R1: unresolved P0/P1.
 function checkOpenP0P1(items) {
-  const open = issueItems(items).filter(
+  const missingIds = findMissingContentIds(items, ['ISSUE']);
+  if (missingIds.length > 0) {
+    return result(
+      'R1-open-p0-p1',
+      'UNKNOWN',
+      'Crawled issue item(s) missing structured content field — cannot evaluate rule (fail-closed).',
+      missingIds
+    );
+  }
+  const issues = issueItems(items);
+  if (issues.length === 0) {
+    return result(
+      'R1-open-p0-p1',
+      'UNKNOWN',
+      'No issue items with structured content in bundle — cannot evaluate rule (fail-closed).',
+      []
+    );
+  }
+  const open = issues.filter(
     (it) => severity(it.content.priority) && !isDone(it.content.status)
   );
   if (open.length === 0) {
@@ -85,7 +114,25 @@ function checkOpenP0P1(items) {
 
 // R2: non-Done issue with no assignee.
 function checkMissingOwner(items) {
-  const unowned = issueItems(items).filter(
+  const missingIds = findMissingContentIds(items, ['ISSUE']);
+  if (missingIds.length > 0) {
+    return result(
+      'R2-missing-owner',
+      'UNKNOWN',
+      'Crawled issue item(s) missing structured content field — cannot evaluate rule (fail-closed).',
+      missingIds
+    );
+  }
+  const issues = issueItems(items);
+  if (issues.length === 0) {
+    return result(
+      'R2-missing-owner',
+      'UNKNOWN',
+      'No issue items with structured content in bundle — cannot evaluate rule (fail-closed).',
+      []
+    );
+  }
+  const unowned = issues.filter(
     (it) => !isDone(it.content.status) && !it.content.assignee
   );
   if (unowned.length === 0) {
@@ -104,9 +151,27 @@ function checkMissingOwner(items) {
 // Dates come from the description or the issue's comments; an issue
 // with no date pair is unverifiable, which makes the check UNKNOWN.
 function checkStaleQa(items) {
-  const done = issueItems(items).filter((it) => isDone(it.content.status));
+  const missingIds = findMissingContentIds(items, ['ISSUE', 'COMMENT']);
+  if (missingIds.length > 0) {
+    return result(
+      'R3-stale-qa',
+      'UNKNOWN',
+      'Crawled issue/comment item(s) missing structured content field — cannot verify QA timestamps (fail-closed).',
+      missingIds
+    );
+  }
+  const issues = issueItems(items);
+  if (issues.length === 0) {
+    return result(
+      'R3-stale-qa',
+      'UNKNOWN',
+      'No issue items with structured content in bundle — cannot verify QA sign-off (fail-closed).',
+      []
+    );
+  }
+  const done = issues.filter((it) => isDone(it.content.status));
   const commentsByKey = {};
-  for (const it of items.filter((i) => i.kind === 'COMMENT' && i.content)) {
+  for (const it of (items || []).filter((i) => i && i.kind === 'COMMENT' && i.content)) {
     (commentsByKey[it.content.key] = commentsByKey[it.content.key] || []).push(it.content.body);
   }
   const stale = [];
@@ -145,7 +210,25 @@ function checkStaleQa(items) {
 
 // R4: non-Done issue scheduled for a different Fix Version.
 function checkCrossVersion(items, fixVersion) {
-  const drifted = issueItems(items).filter((it) => {
+  const missingIds = findMissingContentIds(items, ['ISSUE']);
+  if (missingIds.length > 0) {
+    return result(
+      'R4-cross-version',
+      'UNKNOWN',
+      'Crawled issue item(s) missing structured content field — cannot evaluate rule (fail-closed).',
+      missingIds
+    );
+  }
+  const issues = issueItems(items);
+  if (issues.length === 0) {
+    return result(
+      'R4-cross-version',
+      'UNKNOWN',
+      'No issue items with structured content in bundle — cannot evaluate rule (fail-closed).',
+      []
+    );
+  }
+  const drifted = issues.filter((it) => {
     if (isDone(it.content.status)) return false;
     const versions = it.content.fixVersions || [];
     return versions.length > 0 && versions.some((v) => v !== fixVersion);
@@ -167,7 +250,25 @@ function checkCrossVersion(items, fixVersion) {
 
 // R5: a doc section that still says TBD / TODO.
 function checkStubRunbook(items) {
-  const stubs = pageItems(items).filter((it) => {
+  const missingIds = findMissingContentIds(items, ['PAGE', 'PAGE_SECTION']);
+  if (missingIds.length > 0) {
+    return result(
+      'R5-stub-runbook',
+      'UNKNOWN',
+      'Crawled page item(s) missing structured content field — cannot verify runbook completeness (fail-closed).',
+      missingIds
+    );
+  }
+  const pages = pageItems(items);
+  if (pages.length === 0) {
+    return result(
+      'R5-stub-runbook',
+      'UNKNOWN',
+      'No page items with structured content in bundle — cannot verify runbook completeness (fail-closed).',
+      []
+    );
+  }
+  const stubs = pages.filter((it) => {
     const text = it.content.text || '';
     return STUB_RE.test(text) || STUB_RE2.test(text) || TODO_RE.test(text);
   });
