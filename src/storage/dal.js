@@ -77,6 +77,15 @@ export async function listAuditsByFixVersion(fixVersion, limit = 10) {
   );
 }
 
+// Recent audits across all Fix Versions for the Console Audit History table.
+// Clamps limit defensively to [1, 50] to keep Forge SQL queries fast and bounded.
+export async function listRecentAudits(limit = 15) {
+  const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit) || 15), 50));
+  return select(
+    `SELECT * FROM \`audits\` ORDER BY \`created_at\` DESC LIMIT ${safeLimit}`
+  );
+}
+
 // Cache-first check (Stage 3 circuit-breaker): a repeat audit of the
 // same evidence bundle returns the stored COMPLETE audit at $0 LLM cost.
 // When called inside an in-flight audit, pass excludeAuditId so the
