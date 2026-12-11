@@ -69,18 +69,18 @@ Every response must cite exact `[E#]` IDs from `evidence[]` (never invent eviden
   - `R1-open-p0-p1`: `READY`, `R2-missing-owner`: `READY`, `R6-expired-waiver`: `READY`.
   - `R3-stale-qa`: `BLOCKED` (`PAY-30` `[E15]`, stale QA `2026-11-20` vs commit `2026-11-22`).
   - `R4-cross-version`: `BLOCKED` (`PAY-32` `[E17]`, open in `Payments API v2.5.0`).
-  - `R5-stub-runbook`: `BLOCKED` — `Payments API v2.4.0 RFC` section `Rollback plan` (`[E20]`) states `"Rollback: TBD before prod."`
-  - `L1-rollback-rehearsal`: `BLOCKED` — confirms missing DB migration rollback for `PAY-28` (`[E12]`, `[E20]`).
-  - `L2-waiver-and-signoff`: `UNKNOWN` (`PAY-31` `[E16]` / `[E22]` Slack deferral).
-  - `L3-operational-readiness`: `UNKNOWN` (canary flag `enable_v2_checkout_canary=5%` in Test plan `[E25]` lacks a Done ops ticket).
+  - `R5-stub-runbook`: `BLOCKED` — `Payments API v2.4.0 RFC` section `Rollback plan` (`[E26]`) states `"Rollback: TBD before prod."`
+  - `L1-rollback-rehearsal`: `BLOCKED` — confirms the ledger backfill migration has no rehearsed rollback; the RFC `Rollback plan` is `TBD` (`[E26]`).
+  - `L2-waiver-and-signoff`: `UNKNOWN` (`PAY-31` `[E16]` / `[E28]` Slack deferral).
+  - `L3-operational-readiness`: `UNKNOWN` (`PAY-29` `[E14]` depends on the billing-service contract in `v2.5.0` (`PAY-32`) with no verified contract evidence).
 
 **Formatted Output:**
 - **Verdict:** `BLOCKED` (`Payments API v2.4.0`, audit `spike-1796865618251`, `28` items, bundle `a131a498f080…`)
 - **Top 3 Blockers:**
-  1. `R5-stub-runbook` / `L1-rollback-rehearsal` (`BLOCKED`, `[E12]`, `[E20]`, Owner: Ravi): `PAY-28` backfills the ledger (`[E12]`), and the RFC `Rollback plan` says `"Rollback: TBD before prod."` (`[E20]`). **Unblock:** Document and rehearse a concrete DB rollback (or documented roll-forward kill-switch) in the RFC and re-run the audit.
+  1. `R5-stub-runbook` / `L1-rollback-rehearsal` (`BLOCKED`, `[E26]`, Owner: Ravi): `PAY-28` backfills the ledger, and the RFC `Rollback plan` says `"Rollback: TBD before prod."` (`[E26]`). **Unblock:** Document and rehearse a concrete DB rollback (or documented roll-forward kill-switch) in the RFC and re-run the audit.
   2. `R3-stale-qa` (`BLOCKED`, `[E15]`, Owner: Priya): `PAY-30` QA timestamp (`2026-11-20`) predates commit (`2026-11-22`). **Unblock:** Re-verify QA on the current commit and update `PAY-30`.
   3. `R4-cross-version` (`BLOCKED`, `[E17]`, Owner: Ravi): Linked issue `PAY-32` remains `To Do` in `Payments API v2.5.0`. **Unblock:** Finish `PAY-32` in `v2.4.0` scope or decouple the dependency.
-- **Operational Unknowns:** `L3-operational-readiness` is `UNKNOWN` (`[E25]` — canary flag `enable_v2_checkout_canary=5%` has no verified Done ops ticket) and `L2-waiver-and-signoff` is `UNKNOWN` (`[E16]`, `[E22]`).
+- **Operational Unknowns:** `L3-operational-readiness` is `UNKNOWN` (`[E14]` — `PAY-29` depends on the billing-service contract in `v2.5.0` with no verified contract evidence) and `L2-waiver-and-signoff` is `UNKNOWN` (`[E16]`, `[E28]`).
 - **Console:** `https://sriomkar.atlassian.net/jira/software/projects/PAY` (open **Release Readiness**).
 
 ## 6. Failure Modes & Edge-Case Handling

@@ -71,16 +71,16 @@ Every response must cite exact `[E#]` IDs from `evidence[]` (never invent approv
 - **Checks observed:**
   - `R6-expired-waiver`: `READY` (no expired active waivers in Forge SQL).
   - `R3-stale-qa`: `BLOCKED` — `PAY-30` (`[E15]`) has `QA verified: 2026-11-20` before `Last commit: 2026-11-22`.
-  - `L2-waiver-and-signoff`: `UNKNOWN` — `PAY-31` (`[E16]`) and RFC Security (`[E22]`) state `"pen-test deferred per Slack"`, which is informal and unverifiable (never `READY`).
-  - Remaining checks: `R1-open-p0-p1` `READY`, `R2-missing-owner` `READY`, `R4-cross-version` `BLOCKED` (`PAY-32` `[E17]` in `Payments API v2.5.0`), `R5-stub-runbook` `BLOCKED` (RFC rollback `"TBD"` `[E20]`), `L1-rollback-rehearsal` `BLOCKED`, `L3-operational-readiness` `UNKNOWN` (`[E25]`).
+  - `L2-waiver-and-signoff`: `UNKNOWN` — `PAY-31` (`[E16]`) and RFC Security (`[E28]`) state `"pen-test deferred per Slack"`, which is informal and unverifiable (never `READY`).
+  - Remaining checks: `R1-open-p0-p1` `READY`, `R2-missing-owner` `READY`, `R4-cross-version` `BLOCKED` (`PAY-32` `[E17]` in `Payments API v2.5.0`), `R5-stub-runbook` `BLOCKED` (RFC rollback `"TBD"` `[E26]`), `L1-rollback-rehearsal` `BLOCKED`, `L3-operational-readiness` `UNKNOWN` (`[E14]`).
 
 **Formatted Output:**
 - **Verdict:** `BLOCKED` (`Payments API v2.4.0`, audit `spike-1796865618251`, `28` items, bundle `a131a498f080…`)
 - **Top 3 Blockers:**
   1. `R3-stale-qa` (`BLOCKED`, `[E15]`, Owner: Priya): `PAY-30` shows `Last commit: 2026-11-22` after `QA verified: 2026-11-20`. **Unblock:** Re-run QA on the latest commit and record the updated `QA verified:` date on `PAY-30`.
-  2. `R5-stub-runbook` / `L1-rollback-rehearsal` (`BLOCKED`, `[E20]`, Owner: Ravi): RFC `Rollback plan` says `"Rollback: TBD before prod."` **Unblock:** Replace `"TBD"` with a rehearsed rollback script before requesting any sign-off.
+  2. `R5-stub-runbook` / `L1-rollback-rehearsal` (`BLOCKED`, `[E26]`, Owner: Ravi): RFC `Rollback plan` says `"Rollback: TBD before prod."` **Unblock:** Replace `"TBD"` with a rehearsed rollback script before requesting any sign-off.
   3. `R4-cross-version` (`BLOCKED`, `[E17]`, Owner: Ravi): Linked issue `PAY-32` is `To Do` in `Payments API v2.5.0`. **Unblock:** Finish `PAY-32` in `v2.4.0` or unlink the cross-version blocker.
-- **Unverified Waiver (`UNKNOWN` — cannot approve):** `L2-waiver-and-signoff` (`[E16]`, `[E22]`, Owner: Meera): `PAY-31` relies on an informal Slack pen-test deferral. **Action needed:** Either complete the pen-test or have a named security approver record a formal time-boxed waiver (approver + compensating control + future expiry).
+- **Unverified Waiver (`UNKNOWN` — cannot approve):** `L2-waiver-and-signoff` (`[E16]`, `[E28]`, Owner: Meera): `PAY-31` relies on an informal Slack pen-test deferral. **Action needed:** Either complete the pen-test or have a named security approver record a formal time-boxed waiver (approver + compensating control + future expiry).
 - **Console:** `https://sriomkar.atlassian.net/jira/software/projects/PAY` (open **Release Readiness**).
 
 ## 6. Failure Modes & Edge-Case Handling
