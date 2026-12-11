@@ -1,34 +1,216 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>ShipGate Console — spike</title>
-  <style>
-    body { font-family: sans-serif; margin: 16px; }
-    button { margin: 4px 4px 4px 0; padding: 6px 12px; }
-    #out { background: #f4f4f4; padding: 12px; white-space: pre-wrap; margin-top: 12px; }
-  </style>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ShipGate — Release Readiness Console</title>
 </head>
 <body>
-  <h2>ShipGate Console — spike test buttons</h2>
-  <p>Each button invokes the matching stub handler through the Console resolver. The real console lands in Sprint 3 (SHIP-27).</p>
-  <label>Fix Version: <input id="fixVersion" value="v0.1-spike" /></label>
-  <label>Project Key: <input id="projectKey" value="SHIP" /></label>
-  <div>
-    <button id="checkGate">Check release gate (test 3/6 path)</button>
-    <button id="startAudit">Start audit (tests 7 + 9)</button>
-    <button id="getReport">Get audit report</button>
-    <button id="llmSmoke">LLM smoke test (test 6)</button>
-    <button id="graphSmoke">Graph smoke test (test 8)</button>
-    <button id="runMigrations">Run DB migrations (SHIP-17)</button>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title-row">
+            <h1 class="brand-title">ShipGate</h1>
+            <span class="lozenge lozenge-BRAND">Runs on Atlassian</span>
+            <span id="contextProjectBadge" class="lozenge lozenge-NEUTRAL">Project: PAY</span>
+          </div>
+          <p class="brand-sub">Evidence-grounded Jira + Confluence release gate · Never invents proof</p>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <label class="policy-select-wrap">
+          <span>Policy Pack:</span>
+          <select id="policyPackSelect" aria-label="Compliance Policy Pack"></select>
+        </label>
+      </div>
+    </header>
+
+    <!-- Active Policy Pack Info Strip -->
+    <div id="policyBanner" class="policy-banner"></div>
+
+    <!-- Audit Launcher & 1-Click Judge Sandbox -->
+    <section class="launcher-card" aria-label="Audit Launcher">
+      <div class="launcher-row">
+        <div class="field field-project">
+          <label for="projectKey">Project Key</label>
+          <input id="projectKey" type="text" value="PAY" placeholder="PAY or SHIP" />
+        </div>
+        <div class="field field-version">
+          <label for="fixVersion">Fix Version</label>
+          <input id="fixVersion" type="text" list="versionOptions" value="Payments API v2.4.0" placeholder="e.g. Payments API v2.4.0 or v0.5-predeploy-core" />
+          <datalist id="versionOptions"></datalist>
+        </div>
+        <div class="launcher-actions">
+          <button id="startAuditBtn" class="btn btn-primary" type="button">Run Live Audit</button>
+          <button id="checkGateBtn" class="btn" type="button">Quick Gate Check</button>
+        </div>
+      </div>
+
+      <div class="sandbox-bar">
+        <span><strong>1-Click Judge Sandbox (Zero External Writes · $0 LLM):</strong> Test full Stage 2 + Stage 4 verification on an empty site:</span>
+        <div class="sandbox-buttons">
+          <button id="seedBlockedBtn" class="btn btn-danger-soft btn-sm" type="button">Seed Demo: Payments API v2.4.0 (Blocked)</button>
+          <button id="seedCleanBtn" class="btn btn-ready-soft btn-sm" type="button">Seed Demo: Payments API v2.4.1 (Clean / Ablation)</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Toast Notification Banner -->
+    <div id="toast" class="toast" role="status" aria-live="polite">
+      <span id="toastText"></span>
+      <button id="toastClose" class="btn btn-sm" type="button">Dismiss</button>
+    </div>
+
+    <!-- Verdict Hero Summary -->
+    <section id="verdictHero" class="verdict-hero" aria-label="Release Verdict">
+      <div class="empty-state">
+        <h3>No audit loaded yet</h3>
+        <p>Run a live audit on any Jira Fix Version above, or click a <strong>1-Click Judge Sandbox</strong> scenario to inspect the full forensic scorecard immediately.</p>
+      </div>
+    </section>
+
+    <!-- Workspace Tabs -->
+    <nav class="tabs-bar" role="tablist">
+      <button class="tab-btn active" data-tab="scorecard" role="tab" aria-selected="true" type="button">Gate Scorecard</button>
+      <button class="tab-btn" data-tab="evidence" role="tab" aria-selected="false" type="button">Evidence Ledger <span id="evidenceTabCount" class="lozenge lozenge-NEUTRAL">0</span></button>
+      <button class="tab-btn" data-tab="history" role="tab" aria-selected="false" type="button">Audit History <span id="historyTabCount" class="lozenge lozenge-NEUTRAL">0</span></button>
+      <button class="tab-btn" data-tab="operations" role="tab" aria-selected="false" type="button">Operations &amp; Diagnostics</button>
+    </nav>
+
+    <!-- Tab 1: Gate Scorecard -->
+    <section id="tab-scorecard" class="tab-panel active">
+      <div class="filter-row">
+        <div class="filter-pills" id="verdictFilters">
+          <button class="pill-btn active" data-filter="ALL" type="button">All Checks</button>
+          <button class="pill-btn" data-filter="BLOCKED" type="button">Blocked</button>
+          <button class="pill-btn" data-filter="UNKNOWN" type="button">Unknown</button>
+          <button class="pill-btn" data-filter="CONDITIONAL" type="button">Conditional</button>
+          <button class="pill-btn" data-filter="READY" type="button">Ready</button>
+        </div>
+        <span class="brand-sub">Click any <code>[E#]</code> chip to inspect verbatim evidence &amp; run ablation</span>
+      </div>
+      <div id="scorecardContainer"></div>
+    </section>
+
+    <!-- Tab 2: Evidence Ledger -->
+    <section id="tab-evidence" class="tab-panel">
+      <div class="filter-row">
+        <input id="evidenceSearch" type="text" placeholder="Search [E#], Jira key, Confluence title, or excerpt…" style="flex: 1 1 260px;" />
+        <select id="evidenceKindFilter" aria-label="Filter evidence by kind">
+          <option value="ALL">All Types</option>
+          <option value="ISSUE">Jira Issue</option>
+          <option value="COMMENT">Jira Comment</option>
+          <option value="PAGE_SECTION">Confluence Section</option>
+          <option value="PAGE">Confluence Page</option>
+        </select>
+      </div>
+      <div id="evidenceTableWrap" class="table-card"></div>
+    </section>
+
+    <!-- Tab 3: Audit History -->
+    <section id="tab-history" class="tab-panel">
+      <div class="filter-row">
+        <span class="brand-sub">Stored Forge SQL audits — click any row to inspect its verified report</span>
+        <button id="refreshHistoryBtn" class="btn btn-sm" type="button">Refresh History</button>
+      </div>
+      <div id="historyTableWrap" class="table-card"></div>
+    </section>
+
+    <!-- Tab 4: Operations & Diagnostics -->
+    <section id="tab-operations" class="tab-panel">
+      <div class="ops-grid">
+        <div class="panel-card">
+          <h3>Agent Surface Switcher (SHIP-39)</h3>
+          <p>Every agent surface calls the same shared Forge actions. Flip active agent in Forge KVS without redeploying.</p>
+          <div style="display:flex; flex-direction:column; gap:10px;">
+            <label class="field">
+              <span>Active Agent</span>
+              <select id="agentSelect"></select>
+            </label>
+            <label style="display:flex; align-items:center; gap:8px; font-size:13px;">
+              <input type="checkbox" id="rovoAvailable" />
+              <span>Rovo Chat is available on this site</span>
+            </label>
+            <div>
+              <button id="switchAgentBtn" class="btn btn-soft btn-sm" type="button">Save Agent Config</button>
+            </div>
+            <div id="agentStatus" class="brand-sub"></div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <h3>Platform Diagnostics</h3>
+          <p>Run health checks against Forge SQL, @forge/llm (Haiku 5.5), and Atlassian Teamwork Graph.</p>
+          <div style="display:flex; flex-wrap:wrap; gap:8px;">
+            <button id="runMigrationsBtn" class="btn btn-sm" type="button">Run SQL Migrations</button>
+            <button id="llmSmokeBtn" class="btn btn-sm" type="button">LLM Smoke Test</button>
+            <button id="graphSmokeBtn" class="btn btn-sm" type="button">Teamwork Graph Smoke Test</button>
+          </div>
+          <pre id="diagOut" class="diag-out">Diagnostic output appears here.</pre>
+        </div>
+      </div>
+    </section>
   </div>
-  <h3>Agent switcher (SHIP-39)</h3>
-  <p>Plug-and-play: every agent calls the same Forge actions. Switch the active agent here; Rovo unlocks when Rovo Chat appears on the site.</p>
-  <label>Agent: <select id="agentSelect"></select></label>
-  <label><input type="checkbox" id="rovoAvailable" /> Rovo Chat is now available</label>
-  <button id="switchAgent">Switch agent</button>
-  <span id="agentStatus"></span>
-  <pre id="out">Results appear here.</pre>
+
+  <!-- Slide-Over Forensic Trace Drawer -->
+  <div id="drawerBackdrop" class="backdrop"></div>
+  <aside id="traceDrawer" class="drawer" aria-label="Forensic Trace Drawer">
+    <div class="drawer-header">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span id="drawerEvId" class="mono-chip" style="font-weight:700;">E1</span>
+        <span id="drawerEvKind" class="lozenge lozenge-NEUTRAL">ISSUE</span>
+      </div>
+      <button id="drawerCloseBtn" class="btn btn-sm" type="button">Close</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Commit-Token Waiver Modal -->
+  <div id="waiverModalWrap" class="modal-wrap" role="dialog" aria-modal="true" aria-labelledby="waiverModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="waiverModalTitle" style="margin:0; font-size:16px;">Record Time-Boxed Waiver</h3>
+        <button id="waiverCloseBtn" class="btn btn-sm" type="button">Close</button>
+      </div>
+      <form id="waiverForm">
+        <div class="modal-body">
+          <div class="honesty-note" style="margin-top:0;">
+            <strong>Commit-Time Authorization:</strong> Submitting mints and consumes a single-use <code>commit_token</code> cryptographically bound to this audit's <code>bundle_sha256</code>. The waived check flips to <strong>CONDITIONAL</strong> immediately and carries forward on subsequent audit runs for this Fix Version until expiry.
+          </div>
+          <div class="field">
+            <label for="waiverCheckId">Target Gate Check</label>
+            <input id="waiverCheckId" type="text" readonly />
+          </div>
+          <div class="field">
+            <label for="waiverBundleHash">Bound Bundle SHA-256</label>
+            <input id="waiverBundleHash" type="text" readonly style="font-family:var(--mono); font-size:11px;" />
+          </div>
+          <div class="field">
+            <label for="waiverControl">Compensating Control (required, min 8 chars)</label>
+            <textarea id="waiverControl" rows="3" required placeholder="e.g. 5% canary traffic cap with automated rollback alert on >0.5% 5xx"></textarea>
+          </div>
+          <div class="field">
+            <label for="waiverExpiry">Waiver Expiry Date (must be in the future)</label>
+            <input id="waiverExpiry" type="date" required />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button id="waiverCancelBtn" class="btn" type="button">Cancel</button>
+          <button id="waiverSubmitBtn" class="btn btn-primary" type="submit">Sign &amp; Record Waiver</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <script type="module" src="/src/main.js"></script>
 </body>
 </html>

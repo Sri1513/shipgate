@@ -77,6 +77,15 @@ export async function listAuditsByFixVersion(fixVersion, limit = 10) {
   );
 }
 
+// Recent audits across all Fix Versions for the Console Audit History table.
+// Clamps limit defensively to [1, 50] to keep Forge SQL queries fast and bounded.
+export async function listRecentAudits(limit = 15) {
+  const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit) || 15), 50));
+  return select(
+    `SELECT * FROM \`audits\` ORDER BY \`created_at\` DESC LIMIT ${safeLimit}`
+  );
+}
+
 // Cache-first check (Stage 3 circuit-breaker): a repeat audit of the
 // same evidence bundle returns the stored COMPLETE audit at $0 LLM cost.
 // When called inside an in-flight audit, pass excludeAuditId so the
@@ -169,6 +178,23 @@ export async function clearGateResults(auditId) {
   );
 }
 
+// Update a single gate_results row (e.g. when a human-signed waiver immediately
+// flips a BLOCKED/UNKNOWN check to CONDITIONAL on the audited release).
+export async function updateGateResult(auditId, checkId, patch = {}) {
+  const sets = {};
+  if (patch.verdict !== undefined) sets.verdict = patch.verdict;
+  if (patch.reason !== undefined) {
+    const r = String(patch.reason);
+    sets.reason = r.length > 1000 ? `${r.slice(0, 999)}…` : r;
+  }
+  if (Object.keys(sets).length === 0) return;
+  await update(
+    'gate_results',
+    sets,
+    `\`audit_id\` = ${esc(auditId)} AND \`check_id\` = ${esc(checkId)}`
+  );
+}
+
 // --- waivers ---
 // A CONDITIONAL verdict names an approver + compensating control +
 // future expiry. The nightly job (expireWaivers) flips lapsed rows
@@ -199,6 +225,21 @@ export async function listWaivers(auditId) {
   return select(
     `SELECT * FROM \`waivers\` WHERE \`audit_id\` = ${esc(auditId)} ` +
       `ORDER BY \`created_at\``
+  );
+}
+
+// All waivers recorded against real (non-demo) audits of the same Fix Version
+// so subsequent re-audits carry forward active waivers (and detect expired
+// ones in R6) without Judge Sandbox (`demo-*`) waivers ever leaking into live
+// production release audits.
+export async function listWaiversForFixVersion(fixVersion, { includeDemo = false } = {}) {
+  if (!fixVersion) return [];
+  const demoFilter = includeDemo ? '' : " AND a.`audit_id` NOT LIKE 'demo-%'";
+  return select(
+    `SELECT w.* FROM \`waivers\` w ` +
+      `INNER JOIN \`audits\` a ON w.\`audit_id\` = a.\`audit_id\` ` +
+      `WHERE a.\`fix_version\` = ${esc(fixVersion)}${demoFilter} ` +
+      `ORDER BY w.\`created_at\``
   );
 }
 

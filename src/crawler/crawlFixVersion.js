@@ -79,17 +79,25 @@ async function getJiraIssue(key) {
   const res = await api.asApp().requestJira(route`/rest/api/3/issue/${key}`, {
     query: { fields: JIRA_FIELDS.join(',') },
   });
+  // Level-2 linked issues may sit in restricted projects; surface them as
+  // Partial Visibility instead of crashing the whole audit.
+  if (res.status === 403 || res.status === 404) {
+    return { skipped: true, status: res.status };
+  }
   if (!res.ok) throw new Error(`Jira issue ${key} failed: HTTP ${res.status}`);
-  return res.json();
+  return { skipped: false, issue: await res.json() };
 }
 
 // Remote links on one issue: the exact Confluence pages a human
 // explicitly attached to that ticket. Per-issue failure is tolerated
-// (log + empty) — a missing remotelink must never fail the audit.
-async function getRemoteLinks(key) {
+// and recorded in skippedItems so the Partial Visibility Notice surfaces it.
+async function getRemoteLinks(key, skippedItems) {
   try {
     const res = await api.asApp().requestJira(route`/rest/api/3/issue/${key}/remotelink`, {});
-    if (!res.ok) return [];
+    if (!res.ok) {
+      skippedItems.push({ kind: 'REMOTELINK', id: key, reason: `HTTP ${res.status}` });
+      return [];
+    }
     const data = await res.json();
     return (data || []).map((l) => ({
       title: (l.object && l.object.title) || null,
@@ -97,6 +105,7 @@ async function getRemoteLinks(key) {
     })).filter((l) => l.url);
   } catch (error) {
     console.log(`remotelink ${key} skipped: ${error.message}`);
+    skippedItems.push({ kind: 'REMOTELINK', id: key, reason: error.message });
     return [];
   }
 }
@@ -124,20 +133,22 @@ async function searchConfluencePages(spaceKey) {
 }
 
 // Pages from remotelinks, fetched by id. Best-effort: if the id-based
-// CQL form ever fails, log and return [] — the space fallback still
-// covers same-space pages, and the audit must not fail on a bonus.
-async function searchConfluencePagesByIds(ids) {
+// CQL form ever fails, log, record in skippedItems, and return [] so the
+// space fallback still runs and the Partial Visibility Notice surfaces the gap.
+async function searchConfluencePagesByIds(ids, skippedItems) {
   if (!ids || ids.length === 0) return { results: [] };
   const cql = `type=page AND id in (${ids.join(',')})`;
   try {
     const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
     if (!res.ok) {
       console.log(`confluence id-search failed: HTTP ${res.status} — skipping remotelink pages`);
+      skippedItems.push({ kind: 'CONFLUENCE_PAGE', id: ids.join(','), reason: `HTTP ${res.status}` });
       return { results: [] };
     }
     return res.json();
   } catch (error) {
     console.log(`confluence id-search skipped: ${error.message}`);
+    skippedItems.push({ kind: 'CONFLUENCE_PAGE', id: ids.join(','), reason: error.message });
     return { results: [] };
   }
 }
@@ -226,6 +237,7 @@ function pageToItems(page, storageHtml, viaRemotelink) {
 export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', confluenceSpaceKey = null }) {
   const spaceKey = confluenceSpaceKey || projectKey;
   const rawItems = [];
+  const skippedItems = [];
   let truncated = false;
 
   // --- Level 1: issues carrying the Fix Version (paged, cap 150) ---
@@ -266,7 +278,13 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
       truncated = true;
       break;
     }
-    level2.push(await getJiraIssue(key));
+    const fetched = await getJiraIssue(key);
+    if (fetched.skipped) {
+      console.log(`linked issue ${key} skipped: HTTP ${fetched.status}`);
+      skippedItems.push({ kind: 'ISSUE', id: key, reason: `HTTP ${fetched.status}` });
+      continue;
+    }
+    level2.push(fetched.issue);
   }
 
   // --- Remote links: Confluence pages explicitly attached to level-1 issues ---
@@ -276,7 +294,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   const remoteLinksByKey = {};
   const linkedPageIds = new Set();
   for (const issue of level1) {
-    const links = await getRemoteLinks(issue.key);
+    const links = await getRemoteLinks(issue.key, skippedItems);
     remoteLinksByKey[issue.key] = links;
     for (const link of links) {
       const pageId = pageIdFromUrl(link.url);
@@ -308,7 +326,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   if (extraIds.length > 0 && pageCount < MAX_PAGES) {
     const slots = MAX_PAGES - pageCount;
     if (extraIds.length > slots) truncated = true;
-    const extra = await searchConfluencePagesByIds(extraIds.slice(0, slots));
+    const extra = await searchConfluencePagesByIds(extraIds.slice(0, slots), skippedItems);
     for (const page of extra.results || []) {
       if (seenPageIds.has(String(page.id))) continue;
       seenPageIds.add(String(page.id));
@@ -340,12 +358,13 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   );
 
   console.log(
-    `crawl ${fixVersion}: ${issueCount} issues, ${pageCount} pages (${extraIds.length} via remotelink), ${items.length} evidence items, truncated=${truncated}`
+    `crawl ${fixVersion}: ${issueCount} issues, ${pageCount} pages (${extraIds.length} via remotelink), ${items.length} evidence items, skipped=${skippedItems.length}, truncated=${truncated}`
   );
   return {
     items,
     counts: { issues: issueCount, pages: pageCount, items: items.length },
     bundleSha256,
     truncated,
+    skippedItems,
   };
 }

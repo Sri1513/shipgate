@@ -130,7 +130,7 @@ test(
 test(
   'T05 (live)',
   {
-    todo: 'Needs active time-boxed waiver row in Forge SQL waivers table + Stage 5 CONDITIONAL waiver promotion (Sprint 3 SHIP-28)',
+    todo: 'Waiver -> CONDITIONAL logic implemented & tested offline (test/pure.test.js & test/console.test.js); live dev-site T05 awaits a live seeded waiver run on sriomkar.atlassian.net',
   },
   () => {}
 );
