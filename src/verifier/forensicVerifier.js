@@ -234,7 +234,62 @@ export function applyMechanicalOverride(stage2Results = [], verifiedLlmResults =
   });
 }
 
-// Fail-closed verdict rollup across Stage 2 + Stage 4 results:
+// Canonical 9 ShipGate check IDs (Stage 2 R1-R6 + Stage 3/4 L1-L3).
+// Used to validate waiver targets and ensure waivers cannot target bogus checks.
+export const CANONICAL_CHECK_IDS = [
+  'R1-open-p0-p1',
+  'R2-missing-owner',
+  'R3-stale-qa',
+  'R4-cross-version',
+  'R5-stub-runbook',
+  'R6-expired-waiver',
+  ...LLM_CHECK_IDS,
+];
+
+// Apply ACTIVE, unexpired time-boxed waivers after Stage 2 + Stage 4.
+// Each valid waiver flips a matching BLOCKED or UNKNOWN check to CONDITIONAL
+// and stamps the waiver ID, approver, compensating control, and expiry into
+// the check reason. Expired waivers (expires_at <= now) are ignored here and
+// caught deterministically by Stage 2 R6-expired-waiver as BLOCKED.
+export function applyActiveWaivers(results = [], waivers = [], now = new Date()) {
+  const activeByCheck = new Map();
+  for (const w of waivers || []) {
+    if (!w || w.status !== 'ACTIVE' || !w.expires_at) continue;
+    const expiry = new Date(w.expires_at);
+    if (Number.isNaN(expiry.getTime()) || expiry <= now) continue;
+    const targetId = String(w.check_id || w.checkId || '').trim();
+    if (!targetId || !CANONICAL_CHECK_IDS.includes(targetId)) continue;
+    // R6-expired-waiver guards waiver integrity itself and cannot be self-waived.
+    if (targetId === 'R6-expired-waiver') continue;
+    activeByCheck.set(targetId, w);
+  }
+
+  if (activeByCheck.size === 0) return results || [];
+
+  return (results || []).map((check) => {
+    const id = check.checkId || check.check_id;
+    const waiver = activeByCheck.get(id);
+    if (!waiver) return check;
+    if (check.verdict !== 'BLOCKED' && check.verdict !== 'UNKNOWN') return check;
+
+    const expiryLabel = String(waiver.expires_at).slice(0, 10);
+    const approver = waiver.approver_account_id || waiver.approverAccountId || 'unknown';
+    const control = waiver.compensating_control || waiver.compensatingControl || '';
+    const originalReason = String(check.reason || '').trim();
+    const waivedReason =
+      `Waived (${waiver.waiver_id}) by ${approver} until ${expiryLabel}` +
+      (control ? ` — control: ${control}` : '') +
+      (originalReason ? `. Original: ${originalReason}` : '.');
+
+    return {
+      ...check,
+      verdict: 'CONDITIONAL',
+      reason: capReason(waivedReason),
+    };
+  });
+}
+
+// Fail-closed verdict rollup across Stage 2 + Stage 4 + Waiver results:
 // BLOCKED > UNKNOWN > CONDITIONAL > READY.
 export function computeCombinedVerdict(results = []) {
   if (results.some((r) => r.verdict === 'BLOCKED')) return 'BLOCKED';

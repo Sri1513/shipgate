@@ -178,6 +178,23 @@ export async function clearGateResults(auditId) {
   );
 }
 
+// Update a single gate_results row (e.g. when a human-signed waiver immediately
+// flips a BLOCKED/UNKNOWN check to CONDITIONAL on the audited release).
+export async function updateGateResult(auditId, checkId, patch = {}) {
+  const sets = {};
+  if (patch.verdict !== undefined) sets.verdict = patch.verdict;
+  if (patch.reason !== undefined) {
+    const r = String(patch.reason);
+    sets.reason = r.length > 1000 ? `${r.slice(0, 999)}…` : r;
+  }
+  if (Object.keys(sets).length === 0) return;
+  await update(
+    'gate_results',
+    sets,
+    `\`audit_id\` = ${esc(auditId)} AND \`check_id\` = ${esc(checkId)}`
+  );
+}
+
 // --- waivers ---
 // A CONDITIONAL verdict names an approver + compensating control +
 // future expiry. The nightly job (expireWaivers) flips lapsed rows
@@ -208,6 +225,21 @@ export async function listWaivers(auditId) {
   return select(
     `SELECT * FROM \`waivers\` WHERE \`audit_id\` = ${esc(auditId)} ` +
       `ORDER BY \`created_at\``
+  );
+}
+
+// All waivers recorded against real (non-demo) audits of the same Fix Version
+// so subsequent re-audits carry forward active waivers (and detect expired
+// ones in R6) without Judge Sandbox (`demo-*`) waivers ever leaking into live
+// production release audits.
+export async function listWaiversForFixVersion(fixVersion, { includeDemo = false } = {}) {
+  if (!fixVersion) return [];
+  const demoFilter = includeDemo ? '' : " AND a.`audit_id` NOT LIKE 'demo-%'";
+  return select(
+    `SELECT w.* FROM \`waivers\` w ` +
+      `INNER JOIN \`audits\` a ON w.\`audit_id\` = a.\`audit_id\` ` +
+      `WHERE a.\`fix_version\` = ${esc(fixVersion)}${demoFilter} ` +
+      `ORDER BY w.\`created_at\``
   );
 }
 

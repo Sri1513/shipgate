@@ -7,6 +7,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import api from '@forge/api';
+import { crawlFixVersion } from '../src/crawler/crawlFixVersion.js';
+import {
+  buildVisibilityNotice,
+  getAuditVisibility,
+  saveAuditVisibility,
+} from '../src/storage/auditMetadata.js';
 import {
   DEFAULT_POLICY_PACK_ID,
   getActivePolicyPack,
@@ -83,6 +90,15 @@ function createMemoryDal() {
     },
     async listGateResults(auditId) {
       return [...(gates.get(auditId) || [])];
+    },
+    async updateGateResult(auditId, checkId, patch) {
+      const list = gates.get(auditId) || [];
+      for (let i = 0; i < list.length; i += 1) {
+        if (list[i].check_id === checkId) {
+          list[i] = { ...list[i], ...patch };
+        }
+      }
+      gates.set(auditId, list);
     },
     async createWaiver({ waiverId, auditId, checkId, approverAccountId, compensatingControl, expiresAt }) {
       const row = {
@@ -171,11 +187,28 @@ test('SHIP-27: seedDemoScenario("clean") produces READY and live ablation of [E4
   assert.equal(ablation.affectedChecks[0].afterVerdict, 'UNKNOWN');
 });
 
-test('SHIP-27: recordWaiverWithCommitToken enforces future expiry & bundle_sha256 binding', async () => {
+test('SHIP-27 / T05: recordWaiverWithCommitToken validates checkId, flips check -> CONDITIONAL, and honors bundle binding', async () => {
   const dal = createMemoryDal();
   const report = await seedDemoScenario({ scenario: 'blocked', dal });
+  const now = new Date('2026-12-10T00:00:00Z');
 
-  // 1. Valid future waiver succeeds and mints+consumes commit_token.
+  // 1. Bogus checkId must be rejected against the 9 canonical check IDs.
+  await assert.rejects(
+    () =>
+      recordWaiverWithCommitToken({
+        auditId: report.audit_id,
+        checkId: 'BOGUS-CHECK-99',
+        approverAccountId: 'acc-omkar',
+        compensatingControl: '5% canary cap with automated 5xx alert kill-switch',
+        expiresAt: '2027-01-15T23:59:59Z',
+        expectedBundleSha256: report.bundle_sha256,
+        dal,
+        now,
+      }),
+    /Invalid checkId/i
+  );
+
+  // 2. Valid future waiver succeeds, mints+consumes commit_token, and flips R5 -> CONDITIONAL.
   const okRes = await recordWaiverWithCommitToken({
     auditId: report.audit_id,
     checkId: 'R5-stub-runbook',
@@ -184,18 +217,46 @@ test('SHIP-27: recordWaiverWithCommitToken enforces future expiry & bundle_sha25
     expiresAt: '2027-01-15T23:59:59Z',
     expectedBundleSha256: report.bundle_sha256,
     dal,
-    now: new Date('2026-12-10T00:00:00Z'),
+    now,
   });
 
   assert.equal(okRes.ok, true);
   assert.equal(okRes.waiver.status, 'ACTIVE');
   assert.equal(okRes.waiver.check_id, 'R5-stub-runbook');
   assert.ok(okRes.commitTokenPreview.startsWith('ct-'));
+  // Other blockers (R3/R4/L1) remain open, so overall audit verdict is still BLOCKED.
+  assert.equal(okRes.updatedVerdict, 'BLOCKED');
 
-  const saved = await dal.listWaivers(report.audit_id);
-  assert.equal(saved.length, 1);
+  const gatesAfterOne = await dal.listGateResults(report.audit_id);
+  const r5Row = gatesAfterOne.find((g) => g.check_id === 'R5-stub-runbook');
+  assert.equal(r5Row.verdict, 'CONDITIONAL');
+  assert.match(r5Row.reason, new RegExp(okRes.waiver.waiver_id));
+  assert.match(r5Row.reason, /acc-omkar/);
+  assert.match(r5Row.reason, /2027-01-15/);
 
-  // 2. Past expiry date must be rejected fail-closed.
+  // 3. Waiving all remaining BLOCKED/UNKNOWN checks flips the overall audit verdict to CONDITIONAL.
+  for (const remainingId of [
+    'R3-stale-qa',
+    'R4-cross-version',
+    'L1-rollback-rehearsal',
+    'L2-waiver-and-signoff',
+    'L3-operational-readiness',
+  ]) {
+    await recordWaiverWithCommitToken({
+      auditId: report.audit_id,
+      checkId: remainingId,
+      approverAccountId: 'acc-omkar',
+      compensatingControl: 'Time-boxed release exception approved by engineering lead',
+      expiresAt: '2027-01-15T23:59:59Z',
+      expectedBundleSha256: report.bundle_sha256,
+      dal,
+      now,
+    });
+  }
+  const finalAudit = await dal.getAudit(report.audit_id);
+  assert.equal(finalAudit.verdict, 'CONDITIONAL');
+
+  // 4. Past expiry date must be rejected fail-closed.
   await assert.rejects(
     () =>
       recordWaiverWithCommitToken({
@@ -206,12 +267,12 @@ test('SHIP-27: recordWaiverWithCommitToken enforces future expiry & bundle_sha25
         expiresAt: '2026-12-01T00:00:00Z',
         expectedBundleSha256: report.bundle_sha256,
         dal,
-        now: new Date('2026-12-10T00:00:00Z'),
+        now,
       }),
     /future date/i
   );
 
-  // 3. Drifted bundle_sha256 must fail commit-time authorization.
+  // 5. Drifted bundle_sha256 must fail commit-time authorization.
   await assert.rejects(
     () =>
       recordWaiverWithCommitToken({
@@ -222,10 +283,84 @@ test('SHIP-27: recordWaiverWithCommitToken enforces future expiry & bundle_sha25
         expiresAt: '2027-01-15T23:59:59Z',
         expectedBundleSha256: 'drifted-bundle-hash-0000',
         dal,
-        now: new Date('2026-12-10T00:00:00Z'),
+        now,
       }),
     /bundle mismatch/i
   );
+});
+
+test('SHIP-27: Partial Visibility Notice surfaces unreadable linked items (403) without crashing crawl', async (t) => {
+  // 1. Pure notice builder & KVS persistence check.
+  assert.equal(buildVisibilityNotice({ truncated: false, skippedItems: [] }), null);
+  const mem = new Map();
+  const mockStore = {
+    async get(k) { return mem.get(k); },
+    async set(k, v) { mem.set(k, v); },
+  };
+  const saved = await saveAuditVisibility(
+    'audit-partial-1',
+    { truncated: false, skippedItems: [{ kind: 'ISSUE', id: 'SEC-99', reason: 'HTTP 403' }] },
+    mockStore
+  );
+  assert.match(saved.notice, /Partial Visibility Notice/);
+  assert.equal(saved.skippedCount, 1);
+
+  const loaded = await getAuditVisibility('audit-partial-1', mockStore);
+  assert.equal(loaded.skippedCount, 1);
+  assert.equal(loaded.skippedItems[0].id, 'SEC-99');
+
+  // 2. Live crawler path: HTTP 403 on a level-2 linked issue is recorded in skippedItems (not thrown).
+  const textDoc = (text) => ({
+    type: 'doc',
+    version: 1,
+    content: [{ type: 'paragraph', content: [{ type: 'text', text }] }],
+  });
+  t.mock.method(api, 'asApp', () => ({
+    requestJira: async (routeVal) => {
+      const path = String(routeVal?.value_ ?? routeVal);
+      if (path.includes('/search/jql')) {
+        return {
+          ok: true,
+          json: async () => ({
+            isLast: true,
+            issues: [
+              {
+                key: 'PAY-17',
+                self: 'https://sriomkar.atlassian.net/rest/api/3/issue/PAY-17',
+                fields: {
+                  summary: 'Epic linking to restricted security issue',
+                  status: { name: 'Done' },
+                  priority: { name: 'Medium' },
+                  assignee: { accountId: 'u1', displayName: 'Priya' },
+                  fixVersions: [{ name: 'Payments API v2.4.0' }],
+                  description: textDoc('QA verified: 2026-11-20\nLast commit: 2026-11-19'),
+                  comment: { comments: [] },
+                  issuelinks: [{ outwardIssue: { key: 'SEC-99' } }],
+                },
+              },
+            ],
+          }),
+        };
+      }
+      if (path.includes('/issue/SEC-99')) {
+        return { ok: false, status: 403 };
+      }
+      if (path.endsWith('/remotelink')) {
+        return { ok: true, json: async () => [] };
+      }
+      throw new Error(`Unexpected Jira mock path: ${path}`);
+    },
+    requestConfluence: async () => ({
+      ok: true,
+      json: async () => ({ results: [] }),
+    }),
+  }));
+
+  const crawled = await crawlFixVersion({ fixVersion: 'Payments API v2.4.0', projectKey: 'PAY' });
+  assert.equal(crawled.skippedItems.length, 1);
+  assert.equal(crawled.skippedItems[0].id, 'SEC-99');
+  assert.equal(crawled.skippedItems[0].reason, 'HTTP 403');
+  assert.match(buildVisibilityNotice({ truncated: crawled.truncated, skippedItems: crawled.skippedItems }), /Partial Visibility Notice/);
 });
 
 test('SHIP-27: Policy Packs list defaults and persist switches in KVS mock', async () => {

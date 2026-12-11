@@ -212,8 +212,24 @@ function renderVerdictHero() {
   const verdict = report.status !== 'COMPLETE' ? report.status : report.verdict || 'UNKNOWN';
   const blockedCount = checks.filter((c) => c.verdict === 'BLOCKED').length;
   const unknownCount = checks.filter((c) => c.verdict === 'UNKNOWN').length;
+  const conditionalCount = checks.filter((c) => c.verdict === 'CONDITIONAL').length;
   const readyCount = checks.filter((c) => c.verdict === 'READY').length;
   const activeWaiverCount = waivers.filter((w) => w.status === 'ACTIVE').length;
+  const isDemoAudit = String(report.audit_id || '').startsWith('demo-');
+  const skippedList = Array.isArray(report.skipped_items) ? report.skipped_items : [];
+  const visibilityHtml = report.visibility_notice
+    ? `<div class="visibility-notice" role="alert">
+         <strong>${escapeHtml(report.visibility_notice)}</strong>
+         ${
+           skippedList.length > 0
+             ? `<div style="margin-top:4px;">Skipped sources: ${skippedList
+                 .slice(0, 8)
+                 .map((s) => `<code>${escapeHtml(s.kind)}:${escapeHtml(s.id)} (${escapeHtml(s.reason)})</code>`)
+                 .join(', ')}</div>`
+             : ''
+         }
+       </div>`
+    : '';
 
   el.verdictHero.innerHTML = `
     <div class="verdict-hero-top">
@@ -221,6 +237,7 @@ function renderVerdictHero() {
         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
           <span class="lozenge lozenge-lg lozenge-${escapeHtml(verdict)}">${escapeHtml(verdict)}</span>
           <span class="lozenge lozenge-NEUTRAL">Status: ${escapeHtml(report.status || 'UNKNOWN')}</span>
+          ${isDemoAudit ? '<span class="lozenge lozenge-CONDITIONAL">Demo Sandbox</span>' : ''}
         </div>
         <h2>${escapeHtml(report.fix_version || 'Unnamed Release')}</h2>
         <div class="meta-chips">
@@ -244,14 +261,16 @@ function renderVerdictHero() {
         <div class="kpi-value">${unknownCount}</div>
       </div>
       <div class="kpi-card kpi-waived">
-        <div class="kpi-label">Active Waivers</div>
-        <div class="kpi-value">${activeWaiverCount}</div>
+        <div class="kpi-label">Conditional (${activeWaiverCount} Waiver${activeWaiverCount === 1 ? '' : 's'})</div>
+        <div class="kpi-value">${conditionalCount}</div>
       </div>
       <div class="kpi-card kpi-ready">
         <div class="kpi-label">Ready Checks</div>
         <div class="kpi-value">${readyCount}</div>
       </div>
     </div>
+
+    ${visibilityHtml}
 
     <div class="honesty-note">
       <strong>Honesty Contract:</strong> ShipGate never approves a release autonomously and never invents evidence. Every claim must cite a hashed <code>[E#]</code> evidence item; missing, stale, or prompt-injection-tainted evidence fails closed to <strong>UNKNOWN</strong> or <strong>BLOCKED</strong>.
@@ -291,6 +310,7 @@ function renderCheckCard(check, waiversByCheck) {
       : '<span class="brand-sub">No [E#] cited</span>';
 
   const canWaive =
+    id !== 'R6-expired-waiver' &&
     (check.verdict === 'BLOCKED' || check.verdict === 'UNKNOWN') &&
     state.currentReport?.bundle_sha256;
 
@@ -318,10 +338,11 @@ function renderCheckCard(check, waiversByCheck) {
       ${
         activeWaiver
           ? `<div class="waiver-box">
-               <strong>Time-Boxed Waiver Recorded (${escapeHtml(activeWaiver.waiver_id)}):</strong>
+               <strong>Time-Boxed Waiver Active (${escapeHtml(activeWaiver.waiver_id)} → CONDITIONAL):</strong>
                ${escapeHtml(activeWaiver.compensating_control || '')}
                · Approver: <code>${escapeHtml(activeWaiver.approver_account_id)}</code>
                · Expires: <strong>${escapeHtml(String(activeWaiver.expires_at || '').slice(0, 10))}</strong>
+               · Applied to this audit and carried forward to subsequent audit runs until expiry.
              </div>`
           : ''
       }
@@ -473,10 +494,14 @@ function renderAuditHistory() {
     .map((a) => {
       const verdict = a.status !== 'COMPLETE' ? a.status : a.verdict || 'UNKNOWN';
       const isCurrent = state.currentReport?.audit_id === a.audit_id;
+      const isDemo = String(a.audit_id || '').startsWith('demo-');
       return `
         <tr class="clickable-row" data-audit-id="${escapeHtml(a.audit_id)}" style="${isCurrent ? 'background:#f0f6ff;' : ''}">
           <td><span class="mono-chip">${escapeHtml(a.audit_id)}</span></td>
-          <td><strong>${escapeHtml(a.fix_version)}</strong></td>
+          <td>
+            <strong>${escapeHtml(a.fix_version)}</strong>
+            ${isDemo ? '<span class="lozenge lozenge-CONDITIONAL" style="margin-left:6px;">Demo</span>' : ''}
+          </td>
           <td><span class="lozenge lozenge-${escapeHtml(verdict)}">${escapeHtml(verdict)}</span></td>
           <td>${escapeHtml(a.status)}</td>
           <td><span class="mono-chip">${escapeHtml(shortHash(a.bundle_sha256))}</span></td>
@@ -892,8 +917,9 @@ el.waiverForm.addEventListener('submit', async (evt) => {
     });
     closeWaiverModal();
     await loadAuditReport(state.currentReport.audit_id);
+    await refreshHistory();
     showToast(
-      `Waiver ${res.waiver.waiver_id} recorded via single-use commit_token (${res.commitTokenPreview}).`,
+      `Waiver ${res.waiver.waiver_id} recorded via single-use commit_token (${res.commitTokenPreview}). Check flipped to CONDITIONAL (audit verdict: ${res.updatedVerdict}); carries forward to subsequent audit runs until expiry.`,
       'success'
     );
   } catch (err) {

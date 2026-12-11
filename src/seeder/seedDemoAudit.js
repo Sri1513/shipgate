@@ -17,6 +17,8 @@ import { randomBytes } from 'node:crypto';
 import * as defaultDal from '../storage/dal.js';
 import { runRules } from '../rules/ruleEngine.js';
 import {
+  CANONICAL_CHECK_IDS,
+  applyActiveWaivers,
   computeCombinedVerdict,
   verifyLlmClaims,
 } from '../verifier/forensicVerifier.js';
@@ -148,8 +150,11 @@ export async function recordWaiverWithCommitToken({
   if (!auditId || !String(auditId).trim()) {
     throw new Error('auditId is required to record a waiver.');
   }
-  if (!checkId || !String(checkId).trim()) {
-    throw new Error('checkId is required to record a waiver.');
+  const normalizedCheckId = String(checkId || '').trim();
+  if (!normalizedCheckId || !CANONICAL_CHECK_IDS.includes(normalizedCheckId)) {
+    throw new Error(
+      `Invalid checkId "${normalizedCheckId}". Must be one of: ${CANONICAL_CHECK_IDS.join(', ')}.`
+    );
   }
   const controlText = String(compensatingControl || '').trim();
   if (controlText.length < 8) {
@@ -197,15 +202,40 @@ export async function recordWaiverWithCommitToken({
   const waiver = await dal.createWaiver({
     waiverId,
     auditId,
-    checkId: String(checkId).trim(),
+    checkId: normalizedCheckId,
     approverAccountId: approver,
     compensatingControl: controlText,
     expiresAt: toMySqlTimestamp(expiryDate),
   });
 
+  // Step 4: Apply ACTIVE, unexpired waivers immediately to this audit's stored
+  // gate_results and recompute audits.verdict so the Console and checkReleaseGate
+  // reflect CONDITIONAL right away (subsequent re-audits also honor this waiver).
+  let updatedVerdict = audit.verdict || 'UNKNOWN';
+  if (dal.listGateResults && dal.listWaivers && dal.updateGateResult && dal.updateAudit) {
+    const storedChecks = await dal.listGateResults(auditId);
+    const allWaivers = await dal.listWaivers(auditId);
+    const applied = applyActiveWaivers(storedChecks, allWaivers, now);
+    for (let i = 0; i < applied.length; i += 1) {
+      const before = storedChecks[i];
+      const after = applied[i];
+      if (before && (before.verdict !== after.verdict || before.reason !== after.reason)) {
+        await dal.updateGateResult(auditId, after.check_id || after.checkId, {
+          verdict: after.verdict,
+          reason: after.reason,
+        });
+      }
+    }
+    updatedVerdict = computeCombinedVerdict(applied);
+    if (updatedVerdict !== audit.verdict) {
+      await dal.updateAudit(auditId, { verdict: updatedVerdict });
+    }
+  }
+
   return {
     ok: true,
     waiver,
+    updatedVerdict,
     bundleSha256: audit.bundle_sha256,
     commitTokenPreview: `${token.slice(0, 10)}…`,
   };

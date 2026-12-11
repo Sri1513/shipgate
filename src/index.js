@@ -24,11 +24,16 @@ import {
   listAuditsByFixVersion,
   listRecentAudits,
   listWaivers,
+  listWaiversForFixVersion,
   addGateResult,
   listGateResults,
   clearGateResults,
   expireWaivers as expireLapsedWaivers,
 } from './storage/dal.js';
+import {
+  getAuditVisibility,
+  saveAuditVisibility,
+} from './storage/auditMetadata.js';
 import {
   getActivePolicyPack,
   listPolicyPacks,
@@ -38,6 +43,7 @@ import { crawlFixVersion } from './crawler/crawlFixVersion.js';
 import { runRules } from './rules/ruleEngine.js';
 import { runLlmStage } from './llm/llmStage.js';
 import {
+  applyActiveWaivers,
   applyMechanicalOverride,
   computeCombinedVerdict,
   verifyLlmClaims,
@@ -89,6 +95,7 @@ export async function checkReleaseGate(payload) {
       evidenceIds: JSON.parse(c.evidence_ids || '[]'),
     }));
   const unknowns = checks.filter((c) => c.verdict === 'UNKNOWN').length;
+  const conditionals = checks.filter((c) => c.verdict === 'CONDITIONAL').length;
   return {
     verdict: audit.verdict || 'UNKNOWN',
     reason:
@@ -96,7 +103,9 @@ export async function checkReleaseGate(payload) {
         ? `${blockers.length} blocking check(s).`
         : audit.verdict === 'UNKNOWN'
           ? `${unknowns} check(s) could not be verified.`
-          : 'All Stage 2 & Stage 4 checks passed.',
+          : audit.verdict === 'CONDITIONAL'
+            ? `${conditionals} check(s) cleared via active time-boxed waiver(s).`
+            : 'All Stage 2 & Stage 4 checks passed.',
     fixVersion,
     audit_id: audit.audit_id,
     blockers,
@@ -133,7 +142,20 @@ export async function getAuditReport(payload) {
   // sort numerically for display.
   items.sort((a, b) => Number(a.evidence_id.slice(1)) - Number(b.evidence_id.slice(1)));
   const checks = await listGateResults(auditId);
-  const waivers = await listWaivers(auditId);
+  const auditWaivers = await listWaivers(auditId);
+  // For real (non-demo) audits, include carried-forward waivers from earlier
+  // real audits of the same Fix Version so the Console shows active waivers
+  // that flipped checks to CONDITIONAL on re-audit.
+  let waivers = auditWaivers;
+  if (!String(auditId).startsWith('demo-') && audit.fix_version) {
+    const versionWaivers = await listWaiversForFixVersion(audit.fix_version);
+    const byId = new Map();
+    for (const w of [...(versionWaivers || []), ...(auditWaivers || [])]) {
+      if (w && w.waiver_id) byId.set(w.waiver_id, w);
+    }
+    waivers = [...byId.values()];
+  }
+  const visibility = await getAuditVisibility(auditId);
   return {
     audit_id: audit.audit_id,
     fix_version: audit.fix_version,
@@ -144,6 +166,10 @@ export async function getAuditReport(payload) {
     evidence: items,
     checks,
     waivers,
+    visibility_notice: visibility.notice,
+    skipped_count: visibility.skippedCount,
+    skipped_items: visibility.skippedItems,
+    truncated: visibility.truncated,
   };
 }
 
@@ -230,10 +256,26 @@ export async function auditOrchestrator(event) {
     for (const item of result.items) {
       await addEvidenceItem({ auditId, ...item });
     }
+    // Persist Partial Visibility metadata in Forge KVS if any linked items
+    // were unreadable or crawl caps were reached.
+    await saveAuditVisibility(auditId, {
+      truncated: result.truncated,
+      skippedItems: result.skippedItems || [],
+    });
 
     // Stage 2 (SHIP-19): deterministic rules run on the in-memory items
     // (which carry the hashed `content` — assignee, priority, fixVersions).
-    const waivers = await listWaivers(auditId);
+    // Include waivers on this audit plus carried-forward waivers on the same Fix Version.
+    const [auditWaivers, versionWaivers] = await Promise.all([
+      listWaivers(auditId),
+      listWaiversForFixVersion(fixVersion),
+    ]);
+    const waiversById = new Map();
+    for (const w of [...(versionWaivers || []), ...(auditWaivers || [])]) {
+      if (w && w.waiver_id) waiversById.set(w.waiver_id, w);
+    }
+    const waivers = [...waiversById.values()];
+
     const { results: stage2Results } = runRules(result.items, { fixVersion, waivers });
 
     // Stage 3 (SHIP-21): @forge/llm semantic checks with bundle_sha256 cache
@@ -253,7 +295,9 @@ export async function auditOrchestrator(event) {
       ? applyMechanicalOverride(stage2Results, llmResult.rawChecks)
       : verifyLlmClaims(llmResult.rawChecks, result.items, stage2Results).verifiedChecks;
 
-    const allResults = [...stage2Results, ...verifiedChecks];
+    // Apply ACTIVE, unexpired time-boxed waivers so waived BLOCKED/UNKNOWN
+    // checks flip to CONDITIONAL (naming waiver ID, approver, and expiry).
+    const allResults = applyActiveWaivers([...stage2Results, ...verifiedChecks], waivers);
     const verdict = computeCombinedVerdict(allResults);
 
     await clearGateResults(auditId);
@@ -262,7 +306,7 @@ export async function auditOrchestrator(event) {
     }
     await updateAudit(auditId, { status: 'COMPLETE', bundle_sha256: result.bundleSha256, verdict });
     console.log(
-      `audit ${auditId} COMPLETE: ${result.items.length} evidence items, bundle ${result.bundleSha256}, verdict ${verdict}, llmCalls=${llmResult.llmCalls}, cached=${llmResult.cached}`
+      `audit ${auditId} COMPLETE: ${result.items.length} evidence items, bundle ${result.bundleSha256}, verdict ${verdict}, llmCalls=${llmResult.llmCalls}, cached=${llmResult.cached}, skipped=${(result.skippedItems || []).length}`
     );
     return {
       ok: true,
@@ -273,6 +317,7 @@ export async function auditOrchestrator(event) {
       llmCalls: llmResult.llmCalls,
       cached: llmResult.cached,
       truncated: result.truncated,
+      skippedCount: (result.skippedItems || []).length,
     };
   } catch (error) {
     console.error(`audit ${auditId} FAILED:`, error);

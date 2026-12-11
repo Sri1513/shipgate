@@ -16,7 +16,9 @@ import { canonical, hashItem, htmlToText } from '../src/crawler/evidence.js';
 import { runRules } from '../src/rules/ruleEngine.js';
 import { runLlmStage, MAX_LLM_CALLS_PER_AUDIT } from '../src/llm/llmStage.js';
 import {
+  applyActiveWaivers,
   applyMechanicalOverride,
+  computeCombinedVerdict,
   verifyLlmClaims,
 } from '../src/verifier/forensicVerifier.js';
 import { runAblationCheck } from '../src/verifier/ablation.js';
@@ -302,6 +304,56 @@ test('T04: informal Slack waiver on PAY-31 yields UNKNOWN (never READY)', () => 
     []
   );
   assert.equal(byId(stage4.verifiedChecks).get('L2-waiver-and-signoff').verdict, 'UNKNOWN');
+});
+
+test('T05 (pure): valid time-boxed waiver on BLOCKED check flips check and overall verdict to CONDITIONAL', () => {
+  const { items, cleanLlmChecks } = buildCleanGreenBundle();
+  // Inject a single R3-stale-qa blocker on CLEAN-1 while all other checks remain READY.
+  const oneBlockerItems = items.map((it) =>
+    it.evidenceId === 'E1'
+      ? {
+          ...it,
+          rawExcerpt: 'CLEAN-1: Checkout handler v2.4.1\nQA verified: 2026-11-20\nLast commit: 2026-11-22',
+          content: {
+            ...it.content,
+            description: 'QA verified: 2026-11-20\nLast commit: 2026-11-22',
+          },
+        }
+      : it
+  );
+
+  const now = new Date('2026-12-10T00:00:00Z');
+  const activeWaiver = [
+    {
+      waiver_id: 'W-505',
+      audit_id: 'audit-t05',
+      check_id: 'R3-stale-qa',
+      approver_account_id: 'acc-sec-lead',
+      compensating_control: 'Canary limited to 5% traffic with automated pager alert',
+      expires_at: '2026-12-20T23:59:59Z',
+      status: 'ACTIVE',
+    },
+  ];
+
+  const stage2 = runRules(oneBlockerItems, { fixVersion: CLEAN_FIX_VERSION, waivers: activeWaiver, now });
+  assert.equal(byId(stage2.results).get('R3-stale-qa').verdict, 'BLOCKED');
+  const stage4 = verifyLlmClaims(cleanLlmChecks, oneBlockerItems, stage2.results);
+  const combinedBefore = [...stage2.results, ...stage4.verifiedChecks];
+  assert.equal(computeCombinedVerdict(combinedBefore), 'BLOCKED');
+
+  // Applying the active unexpired waiver flips R3-stale-qa AND the overall verdict to CONDITIONAL.
+  const afterWaivers = applyActiveWaivers(combinedBefore, activeWaiver, now);
+  const r3 = byId(afterWaivers).get('R3-stale-qa');
+  assert.equal(r3.verdict, 'CONDITIONAL');
+  assert.match(r3.reason, /W-505/);
+  assert.match(r3.reason, /acc-sec-lead/);
+  assert.match(r3.reason, /2026-12-20/);
+  assert.equal(computeCombinedVerdict(afterWaivers), 'CONDITIONAL');
+
+  // After expiry, applyActiveWaivers ignores the lapsed waiver and verdict stays BLOCKED.
+  const afterExpiry = applyActiveWaivers(combinedBefore, activeWaiver, new Date('2026-12-25T00:00:00Z'));
+  assert.equal(byId(afterExpiry).get('R3-stale-qa').verdict, 'BLOCKED');
+  assert.equal(computeCombinedVerdict(afterExpiry), 'BLOCKED');
 });
 
 test('T06: expired ACTIVE waiver triggers R6 BLOCKED; future or EXPIRED status math matches contract', () => {

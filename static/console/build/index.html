@@ -4,8 +4,8 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ShipGate — Release Readiness Console</title>
-  <script type="module" crossorigin src="./assets/index-CRBrL1_E.js"></script>
-  <link rel="stylesheet" crossorigin href="./assets/index-CVTmkba_.css">
+  <script type="module" crossorigin src="./assets/index-Bpsy27sM.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-vE6vu7ws.css">
 </head>
 <body>
   <div class="app-shell">
@@ -95,6 +95,7 @@
           <button class="pill-btn active" data-filter="ALL" type="button">All Checks</button>
           <button class="pill-btn" data-filter="BLOCKED" type="button">Blocked</button>
           <button class="pill-btn" data-filter="UNKNOWN" type="button">Unknown</button>
+          <button class="pill-btn" data-filter="CONDITIONAL" type="button">Conditional</button>
           <button class="pill-btn" data-filter="READY" type="button">Ready</button>
         </div>
         <span class="brand-sub">Click any <code>[E#]</code> chip to inspect verbatim evidence &amp; run ablation</span>
@@ -185,7 +186,7 @@
       <form id="waiverForm">
         <div class="modal-body">
           <div class="honesty-note" style="margin-top:0;">
-            <strong>Commit-Time Authorization:</strong> Submitting mints and consumes a single-use <code>commit_token</code> cryptographically bound to this audit's <code>bundle_sha256</code>.
+            <strong>Commit-Time Authorization:</strong> Submitting mints and consumes a single-use <code>commit_token</code> cryptographically bound to this audit's <code>bundle_sha256</code>. The waived check flips to <strong>CONDITIONAL</strong> immediately and carries forward on subsequent audit runs for this Fix Version until expiry.
           </div>
           <div class="field">
             <label for="waiverCheckId">Target Gate Check</label>
