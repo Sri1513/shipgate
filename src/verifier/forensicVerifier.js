@@ -93,6 +93,13 @@ function formatVerifiedReason({ baseReason, quote, trace }) {
   return capReason(`${baseReason}${quoteSuffix} ${tag}`);
 }
 
+const STAGE3_PARSE_FAILURE_STATUSES = new Set([
+  'EMPTY_RESPONSE',
+  'TRUNCATED_RESPONSE',
+  'PARSE_FAILED',
+  'MISSING_CHECK',
+]);
+
 // Verify a single Stage 3 LLM claim against the crawled [E#] evidence map.
 export function verifySingleClaim(claim, evidenceMap) {
   const checkId = String(claim?.checkId || claim?.check_id || '').trim();
@@ -104,6 +111,10 @@ export function verifySingleClaim(claim, evidenceMap) {
       ? claim.reason.trim()
       : 'No explanation provided.';
   const rawQuote = typeof claim?.verbatimQuote === 'string' ? claim.verbatimQuote : '';
+  const parseStatus = typeof claim?.parseStatus === 'string' ? claim.parseStatus.trim() : '';
+  const isParseFailure = STAGE3_PARSE_FAILURE_STATUSES.has(parseStatus);
+  const insufficientEvidence =
+    claim?.insufficientEvidence === true || claim?.insufficient_evidence === true;
   const rawIds = parseEvidenceIds(claim?.evidenceIds ?? claim?.evidence_ids).map((id) =>
     String(id || '').trim().toUpperCase()
   );
@@ -160,10 +171,18 @@ export function verifySingleClaim(claim, evidenceMap) {
         baseReason = `Verbatim quote could not be verified inside cited evidence [${validIds.join(', ') || 'none'}] — downgraded to UNKNOWN.`;
       }
     } else if (verdict === 'UNKNOWN') {
-      // An UNKNOWN claim with no quote (e.g. missing evidence or circuit-breaker)
-      // stays UNKNOWN; if it attempted a quote that failed to match, record it.
-      if (normalizedQuote.length > 0 && !quoteMatched) {
+      // Distinguish Stage 3 parse/truncation failures and well-formed honest
+      // insufficient-evidence responses from generic unverified UNKNOWN claims.
+      if (isParseFailure) {
+        trace = 'STAGE3_PARSE_FAILURE';
+      } else if (normalizedQuote.length > 0 && !quoteMatched) {
         trace = 'QUOTE_VERIFICATION_FAILED';
+      } else if (
+        insufficientEvidence &&
+        uniqueIds.length === 0 &&
+        normalizedQuote.length === 0
+      ) {
+        trace = 'INSUFFICIENT_EVIDENCE';
       } else if (validIds.length === 0 || normalizedQuote.length === 0) {
         trace = 'UNVERIFIED_UNKNOWN';
       }

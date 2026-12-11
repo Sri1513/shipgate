@@ -25,9 +25,11 @@ import {
 } from './prompts.js';
 import {
   buildFailClosedChecks,
+  extractLlmResponseMeta,
   extractTextFromLlmResponse,
   normalizeLlmChecks,
   parseJsonObject,
+  parseJsonSynthesis,
 } from './schemas.js';
 
 // Hard per-audit LLM call cap (Cost Circuit-Breaker #2).
@@ -41,6 +43,17 @@ function isUnsupportedModelError(err) {
     msg.includes('model not found') ||
     msg.includes('unknown model')
   );
+}
+
+function isTruncatedFinishReason(finishReason) {
+  const normalized = String(finishReason || '').toLowerCase();
+  return normalized === 'length' || normalized === 'max_tokens';
+}
+
+function safeLogPreview(text, maxChars = 300) {
+  const singleLine = String(text || '').replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= maxChars) return singleLine;
+  return `${singleLine.slice(0, maxChars)}…`;
 }
 
 // Convert a stored Forge SQL `gate_results` row back into a normalized check object.
@@ -64,7 +77,7 @@ function rowToCachedCheck(row) {
 
 // Run Stage 3 semantic analysis for an in-flight audit.
 // Accepting `chatFn` and `dal` with production defaults allows unit tests in
-// SHIP-23 to inject deterministic stubs without mocking ESM imports.
+// SHIP-23/SHIP-40 to inject deterministic stubs without mocking ESM imports.
 export async function runLlmStage({
   auditId,
   fixVersion,
@@ -132,11 +145,18 @@ export async function runLlmStage({
     // --- Call 1: Tier-1 Extraction (claude-haiku-5-5) ---
     const haikuPrompt = buildHaikuExtractionPrompt({ fixVersion, items });
     const haikuResp = await guardedChat(haikuPrompt);
+    const haikuMeta = extractLlmResponseMeta(haikuResp);
     const haikuText = extractTextFromLlmResponse(haikuResp);
-    const haikuSignals = parseJsonObject(haikuText) || {
+    const haikuParsed = parseJsonObject(haikuText);
+    const haikuSignals = haikuParsed || {
       signals: [],
       adversarial_injections: [],
     };
+    if (!haikuParsed) {
+      console.warn(
+        `Stage 3 Haiku parse fallback for audit ${auditId || 'unknown'}: finish=${haikuMeta.finishReason || 'unknown'}, len=${haikuText.length}, preview=${JSON.stringify(safeLogPreview(haikuText, 200))}`
+      );
+    }
 
     // --- Call 2: Tier-2 Synthesis (claude-sonnet-5-5) ---
     const sonnetPrompt = buildSonnetSynthesisPrompt({
@@ -159,12 +179,45 @@ export async function runLlmStage({
       }
     }
 
+    const sonnetMeta = extractLlmResponseMeta(sonnetResp);
     const sonnetText = extractTextFromLlmResponse(sonnetResp);
-    const parsedSynthesis = parseJsonObject(sonnetText);
-    const rawChecks = normalizeLlmChecks(parsedSynthesis);
+    const parsedSynthesis = parseJsonSynthesis(sonnetText);
+
+    // Determine exact parse status & diagnostic reason when synthesis fails or is partial.
+    let fallbackParseStatus = null;
+    let fallbackReason = null;
+    if (!sonnetText.trim()) {
+      fallbackParseStatus = 'EMPTY_RESPONSE';
+      fallbackReason = `Stage 3 Sonnet returned empty content (finish_reason=${sonnetMeta.finishReason || 'unknown'}) — failing closed to UNKNOWN.`;
+    } else if (!parsedSynthesis && isTruncatedFinishReason(sonnetMeta.finishReason)) {
+      fallbackParseStatus = 'TRUNCATED_RESPONSE';
+      fallbackReason =
+        'Stage 3 Sonnet output was truncated at max_completion_tokens before closing JSON — failing closed to UNKNOWN.';
+    } else if (!parsedSynthesis) {
+      fallbackParseStatus = 'PARSE_FAILED';
+      fallbackReason =
+        'Stage 3 Sonnet output could not be parsed as valid JSON — failing closed to UNKNOWN.';
+    }
+
+    const rawChecks = normalizeLlmChecks(parsedSynthesis, {
+      fallbackParseStatus,
+      fallbackReason,
+    });
+
+    const parsedCheckCount = rawChecks.filter((c) => c.parseStatus === 'OK').length;
+    const overallParseStatus =
+      parsedCheckCount === LLM_CHECK_IDS.length
+        ? 'OK'
+        : fallbackParseStatus || (parsedCheckCount > 0 ? 'PARTIAL_CHECKS' : 'MISSING_CHECK');
+
+    if (overallParseStatus !== 'OK') {
+      console.warn(
+        `Stage 3 synthesis diagnostic for audit ${auditId || 'unknown'}: parseStatus=${overallParseStatus}, parsedChecks=${parsedCheckCount}/${LLM_CHECK_IDS.length}, finish=${sonnetMeta.finishReason || 'unknown'}, len=${sonnetText.length}, keys=${JSON.stringify(sonnetMeta.topLevelKeys)}, usage=${JSON.stringify(sonnetMeta.usage || {})}, preview=${JSON.stringify(safeLogPreview(sonnetText, 300))}`
+      );
+    }
 
     console.log(
-      `Stage 3 COMPLETE for audit ${auditId || 'unknown'}: ${llmCalls} LLM call(s), verdicts=${rawChecks.map((c) => `${c.checkId}:${c.verdict}`).join(',')}`
+      `Stage 3 COMPLETE for audit ${auditId || 'unknown'}: ${llmCalls} LLM call(s), parseStatus=${overallParseStatus}, sonnetFinish=${sonnetMeta.finishReason || 'unknown'}, verdicts=${rawChecks.map((c) => `${c.checkId}:${c.verdict}`).join(',')}`
     );
 
     return {
@@ -172,6 +225,14 @@ export async function runLlmStage({
       sourceAuditId: null,
       llmCalls,
       rawChecks,
+      diagnostics: {
+        parseStatus: overallParseStatus,
+        parsedCheckCount,
+        haikuFinishReason: haikuMeta.finishReason,
+        sonnetFinishReason: sonnetMeta.finishReason,
+        sonnetTextLength: sonnetText.length,
+        haikuSignalCount: Array.isArray(haikuSignals.signals) ? haikuSignals.signals.length : 0,
+      },
     };
   } catch (err) {
     // Zero auto-retry on billing, rate-limit, timeout, or schema errors:
