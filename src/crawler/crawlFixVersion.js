@@ -17,6 +17,12 @@
 //   project key — SHIP project and SHIP space share the key), PLUS
 //   pages explicitly linked from level-1 issues via Jira remotelinks
 //   (fetched by page id, merged after the space results, deduped).
+//   When the space search returns ZERO pages (space key != project
+//   key, e.g. MOBL project vs MD "Mobile Development" space — proven
+//   live Dec 16), fall back to a CQL text search over the Fix
+//   Version, project key and Jira project name, so doc checks judge
+//   real pages instead of failing UNKNOWN by absence. Fallback use
+//   is logged and surfaced in the Partial Visibility Notice.
 //
 // Stage 1 patch (Nov 30, Gemini review — verified against the code):
 // - Jira fields expanded for Stage 2 (SHIP-19): assignee, priority,
@@ -132,6 +138,66 @@ async function searchConfluencePages(spaceKey) {
   return res.json();
 }
 
+// CQL phrase term: strip characters that would break out of the
+// quoted phrase (quote, backslash) — terms come from user-typed
+// Fix Version / project fields, never trusted as raw CQL.
+function cqlPhrase(term) {
+  return String(term || '').replace(/["\\]/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// Fallback CQL when the space search finds nothing. Text search
+// covers title + body in Confluence, so no separate title clause.
+// Terms are deduped case-insensitively; empty terms dropped.
+export function buildFallbackCql(terms) {
+  const seen = new Set();
+  const clauses = [];
+  for (const term of terms || []) {
+    const phrase = cqlPhrase(term);
+    if (!phrase || seen.has(phrase.toLowerCase())) continue;
+    seen.add(phrase.toLowerCase());
+    clauses.push(`text ~ "${phrase}"`);
+  }
+  if (clauses.length === 0) return null;
+  return `type=page AND (${clauses.join(' OR ')}) ORDER BY lastmodified DESC`;
+}
+
+// Jira project display name (e.g. MOBL -> "Mobile Dev"): the phrase
+// humans actually write in Confluence, unlike the project key.
+// Best-effort — any failure just means one fewer fallback term.
+async function getProjectName(projectKey) {
+  try {
+    const res = await api.asApp().requestJira(route`/rest/api/3/project/${projectKey}`, {});
+    if (!res.ok) return null;
+    const data = await res.json();
+    return (data && data.name) || null;
+  } catch (error) {
+    console.log(`project name lookup skipped: ${error.message}`);
+    return null;
+  }
+}
+
+// Text-search fallback, same endpoint/expand/cap as the space
+// search. Fail-closed: any error records a skipped item (surfaced
+// in the Partial Visibility Notice) and returns no pages, i.e.
+// exactly the pre-fallback behavior — never invented evidence.
+async function searchConfluencePagesFallback(terms, skippedItems) {
+  const cql = buildFallbackCql(terms);
+  if (!cql) return { results: [] };
+  try {
+    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
+    if (!res.ok) {
+      console.log(`confluence fallback search failed: HTTP ${res.status} — no fallback pages`);
+      skippedItems.push({ kind: 'CONFLUENCE_DISCOVERY', id: 'fallback', reason: `text-search fallback failed: HTTP ${res.status}` });
+      return { results: [] };
+    }
+    return res.json();
+  } catch (error) {
+    console.log(`confluence fallback search skipped: ${error.message}`);
+    skippedItems.push({ kind: 'CONFLUENCE_DISCOVERY', id: 'fallback', reason: `text-search fallback failed: ${error.message}` });
+    return { results: [] };
+  }
+}
+
 // Pages from remotelinks, fetched by id. Best-effort: if the id-based
 // CQL form ever fails, log, record in skippedItems, and return [] so the
 // space fallback still runs and the Partial Visibility Notice surfaces the gap.
@@ -210,7 +276,7 @@ function issueToItems(issue, remoteLinks) {
 // Confluence HTML-escaped ("QA &amp; Stress-Test Checklist"), so they
 // are decoded here too — the summary is what the report and the
 // Forensic Trace drawer show.
-function pageToItems(page, storageHtml, viaRemotelink) {
+function pageToItems(page, storageHtml, viaRemotelink, viaDiscoveryFallback = false) {
   const sections = splitPageByHeading(storageHtml);
   const title = decodeEntities(page.title || '');
   return sections.map((section) => {
@@ -229,6 +295,7 @@ function pageToItems(page, storageHtml, viaRemotelink) {
         heading,
         text,
         viaRemotelink: !!viaRemotelink,
+        viaDiscoveryFallback: !!viaDiscoveryFallback,
       },
     };
   });
@@ -309,15 +376,40 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
 
   // --- Confluence pages in the space (cap 25) ---
   const search = await searchConfluencePages(spaceKey);
-  const pages = (search.results || []).slice(0, MAX_PAGES);
+  let pages = (search.results || []).slice(0, MAX_PAGES);
   if ((search.results || []).length > MAX_PAGES) truncated = true;
+  // Space key != project key (MOBL vs MD): zero pages would make
+  // every doc check UNKNOWN by absence even when runbooks exist.
+  // Fall back to text search; remotelink merge below dedupes by id
+  // against whatever this finds, cap unchanged.
+  const discovery = { spaceKey, fallbackUsed: false, fallbackPages: 0 };
+  if (pages.length === 0) {
+    const projectName = await getProjectName(projectKey);
+    const fallback = await searchConfluencePagesFallback(
+      [fixVersion, projectKey, projectName],
+      skippedItems
+    );
+    pages = (fallback.results || []).slice(0, MAX_PAGES);
+    if ((fallback.results || []).length > MAX_PAGES) truncated = true;
+    discovery.fallbackUsed = true;
+    discovery.fallbackPages = pages.length;
+    console.log(
+      `confluence space ${spaceKey} empty — text-search fallback ` +
+      `(version/project/name) found ${pages.length} page(s)`
+    );
+    skippedItems.push({
+      kind: 'CONFLUENCE_DISCOVERY',
+      id: spaceKey,
+      reason: `space ${spaceKey} returned no pages; text-search fallback found ${pages.length} page(s)`,
+    });
+  }
   const seenPageIds = new Set(pages.map((p) => String(p.id)));
   let pageCount = 0;
   for (const page of pages) {
     // Body rides along in the search response (expand=body.storage).
     const storageHtml =
       (page.body && page.body.storage && page.body.storage.value) || '';
-    rawItems.push(...pageToItems(page, storageHtml, false));
+    rawItems.push(...pageToItems(page, storageHtml, false, discovery.fallbackUsed));
     pageCount += 1;
   }
 
@@ -358,7 +450,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   );
 
   console.log(
-    `crawl ${fixVersion}: ${issueCount} issues, ${pageCount} pages (${extraIds.length} via remotelink), ${items.length} evidence items, skipped=${skippedItems.length}, truncated=${truncated}`
+    `crawl ${fixVersion}: ${issueCount} issues, ${pageCount} pages (${extraIds.length} via remotelink, fallback=${discovery.fallbackUsed}), ${items.length} evidence items, skipped=${skippedItems.length}, truncated=${truncated}`
   );
   return {
     items,
@@ -366,5 +458,6 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
     bundleSha256,
     truncated,
     skippedItems,
+    discovery,
   };
 }

@@ -8,7 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import api from '@forge/api';
-import { crawlFixVersion } from '../src/crawler/crawlFixVersion.js';
+import { buildFallbackCql, crawlFixVersion } from '../src/crawler/crawlFixVersion.js';
 import {
   buildVisibilityNotice,
   getAuditVisibility,
@@ -357,9 +357,10 @@ test('SHIP-27: Partial Visibility Notice surfaces unreadable linked items (403) 
   }));
 
   const crawled = await crawlFixVersion({ fixVersion: 'Payments API v2.4.0', projectKey: 'PAY' });
-  assert.equal(crawled.skippedItems.length, 1);
-  assert.equal(crawled.skippedItems[0].id, 'SEC-99');
-  assert.equal(crawled.skippedItems[0].reason, 'HTTP 403');
+  const unreadable = crawled.skippedItems.filter((s) => s.kind !== 'CONFLUENCE_DISCOVERY');
+  assert.equal(unreadable.length, 1);
+  assert.equal(unreadable[0].id, 'SEC-99');
+  assert.equal(unreadable[0].reason, 'HTTP 403');
   assert.match(buildVisibilityNotice({ truncated: crawled.truncated, skippedItems: crawled.skippedItems }), /Partial Visibility Notice/);
 });
 
@@ -385,4 +386,106 @@ test('SHIP-27: Policy Packs list defaults and persist switches in KVS mock', asy
   assert.equal((await getActivePolicyPack(mockStore)).activePackId, 'fintech-pci');
 
   await assert.rejects(() => setActivePolicyPack('nonexistent-pack', mockStore), /Unknown policy pack/);
+});
+
+// --- Confluence discovery fallback (MOBL project vs MD space) ---
+
+function decodeRoute(routeVal) {
+  const raw = String(routeVal?.value_ ?? routeVal);
+  try { return decodeURIComponent(raw); } catch { return raw; }
+}
+
+function mockCrawlApi(t, { spaceResults, fallbackResults, fallbackStatus = 200 }) {
+  const calls = { confluence: [], jira: [] };
+  t.mock.method(api, 'asApp', () => ({
+    requestJira: async (routeVal) => {
+      const path = decodeRoute(routeVal);
+      calls.jira.push(path);
+      if (path.includes('/search/jql')) {
+        return { ok: true, json: async () => ({ isLast: true, issues: [] }) };
+      }
+      if (path.includes('/project/MOBL')) {
+        return { ok: true, json: async () => ({ key: 'MOBL', name: 'Mobile Dev' }) };
+      }
+      throw new Error(`Unexpected Jira mock path: ${path}`);
+    },
+    requestConfluence: async (routeVal) => {
+      const path = decodeRoute(routeVal);
+      calls.confluence.push(path);
+      if (path.includes('space=MOBL')) {
+        return { ok: true, json: async () => ({ results: spaceResults }) };
+      }
+      if (path.includes('text ~')) {
+        if (fallbackStatus !== 200) return { ok: false, status: fallbackStatus };
+        return { ok: true, json: async () => ({ results: fallbackResults }) };
+      }
+      throw new Error(`Unexpected Confluence mock path: ${path}`);
+    },
+  }));
+  return calls;
+}
+
+const runbookPage = {
+  id: '777',
+  title: 'DevOps Runbooks',
+  _links: { self: 'https://one-atlas-zrzk.atlassian.net/wiki/rest/api/content/777' },
+  body: { storage: { value: '<h1>Rollback</h1><p>Rehearsed rollback steps for Mobile Dev.</p>' } },
+};
+
+test('discovery fallback: empty space falls back to text search incl. project name', async (t) => {
+  const calls = mockCrawlApi(t, { spaceResults: [], fallbackResults: [runbookPage] });
+  const crawled = await crawlFixVersion({ fixVersion: 'Version 1.0', projectKey: 'MOBL' });
+
+  assert.equal(crawled.discovery.fallbackUsed, true);
+  assert.equal(crawled.discovery.fallbackPages, 1);
+  assert.equal(crawled.counts.pages, 1);
+  const pageItems = crawled.items.filter((i) => i.kind.startsWith('PAGE'));
+  assert.equal(pageItems.length, 1);
+  assert.equal(pageItems[0].content.title, 'DevOps Runbooks');
+  assert.equal(pageItems[0].content.viaDiscoveryFallback, true);
+
+  const fallbackCall = calls.confluence.find((p) => p.includes('text ~'));
+  assert.ok(fallbackCall, 'fallback CQL search was issued');
+  assert.match(fallbackCall, /text ~ "Version 1\.0"/);
+  assert.match(fallbackCall, /text ~ "MOBL"/);
+  assert.match(fallbackCall, /text ~ "Mobile Dev"/);
+
+  const notice = buildVisibilityNotice({ truncated: crawled.truncated, skippedItems: crawled.skippedItems });
+  assert.match(notice, /Confluence discovery: space MOBL returned no pages; text-search fallback found 1 page/);
+});
+
+test('discovery fallback: non-empty space never triggers fallback', async (t) => {
+  const calls = mockCrawlApi(t, { spaceResults: [runbookPage], fallbackResults: [] });
+  const crawled = await crawlFixVersion({ fixVersion: 'Version 1.0', projectKey: 'MOBL' });
+
+  assert.equal(crawled.discovery.fallbackUsed, false);
+  assert.equal(crawled.counts.pages, 1);
+  assert.equal(calls.confluence.filter((p) => p.includes('text ~')).length, 0);
+  assert.equal(crawled.skippedItems.filter((s) => s.kind === 'CONFLUENCE_DISCOVERY').length, 0);
+});
+
+test('discovery fallback: fallback failure fails closed, audit still completes', async (t) => {
+  mockCrawlApi(t, { spaceResults: [], fallbackResults: [], fallbackStatus: 500 });
+  const crawled = await crawlFixVersion({ fixVersion: 'Version 1.0', projectKey: 'MOBL' });
+
+  assert.equal(crawled.discovery.fallbackUsed, true);
+  assert.equal(crawled.counts.pages, 0);
+  const discovery = crawled.skippedItems.filter((s) => s.kind === 'CONFLUENCE_DISCOVERY');
+  assert.ok(discovery.some((s) => /fallback failed: HTTP 500/.test(s.reason)));
+  assert.match(
+    buildVisibilityNotice({ truncated: crawled.truncated, skippedItems: crawled.skippedItems }),
+    /Partial Visibility Notice/
+  );
+});
+
+test('buildFallbackCql: dedupes, strips quote breakout, null on no terms', () => {
+  assert.equal(
+    buildFallbackCql(['Version 1.0', 'MOBL', 'mobl', '', null]),
+    'type=page AND (text ~ "Version 1.0" OR text ~ "MOBL") ORDER BY lastmodified DESC'
+  );
+  assert.equal(
+    buildFallbackCql(['x" OR type=user']),
+    'type=page AND (text ~ "x OR type=user") ORDER BY lastmodified DESC'
+  );
+  assert.equal(buildFallbackCql(['', null, undefined]), null);
 });
