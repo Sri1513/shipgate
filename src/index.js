@@ -12,7 +12,7 @@ import { Queue } from '@forge/events';
 import { chat } from '@forge/llm';
 import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
-import api, { route } from '@forge/api';
+import api, { route, getAppContext } from '@forge/api';
 import { runMigrations } from './storage/migrations.js';
 import {
   createAudit,
@@ -55,6 +55,10 @@ import {
 } from './seeder/seedDemoAudit.js';
 import { listAgents } from './agents/agentRegistry.js';
 import { getAgentConfig, setAgentConfig } from './agents/agentConfig.js';
+import {
+  getReleaseDependencies as getReleaseDependenciesTool,
+  listReleaseAudits as listReleaseAuditsTool,
+} from './mcp/releaseTools.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -171,6 +175,131 @@ export async function getAuditReport(payload) {
     skipped_items: visibility.skippedItems,
     truncated: visibility.truncated,
   };
+}
+
+// --- Read-only MCP discovery + dependency tools ---
+// list_release_audits: discover audited releases without knowing an
+// audit_id. get_release_dependencies: typed issue-link edges, bundle
+// cross-references, blocking checks, Teamwork Graph hierarchy.
+// No writes, no LLM calls, no new scopes (read:jira-work +
+// read:graph:issue:jira already declared).
+
+export async function listReleaseAudits(payload) {
+  return listReleaseAuditsTool(payload, { listRecentAudits, listEvidence });
+}
+
+async function fetchReleaseIssues(projectKey, fixVersion) {
+  const jql = `project = ${projectKey} AND fixVersion = "${String(fixVersion).replace(/"/g, '')}" ORDER BY key ASC`;
+  const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jql,
+      fields: ['key', 'summary', 'status', 'fixVersions', 'issuelinks'],
+      maxResults: 100,
+    }),
+  });
+  if (!res.ok) return { issues: [], error: `Jira search failed: HTTP ${res.status}` };
+  const data = await res.json();
+  return { issues: data.issues || [] };
+}
+
+function cloudIdFromContext() {
+  try {
+    const ctx = getAppContext();
+    const contexts =
+      (ctx && ctx.installation && ctx.installation.contexts) || [];
+    for (const c of contexts) {
+      if (c && c.cloudId) return c.cloudId;
+    }
+    const ari = ctx && ctx.contextAri ? String(ctx.contextAri) : '';
+    const m = ari.match(/ari:cloud:[^:]+:([0-9a-f-]{36}):/i);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+// Curated Teamwork Graph traversal: jiraWorkItemHierarchy
+// (PARENT/CHILD/BLOCKS/BLOCKED_BY/LINKED) per release issue, capped
+// at 10 issues. Fail-soft: any error is reported in diagnostics,
+// the bundle/Jira dependency view still returns.
+async function fetchGraphHierarchy(issueKeys, jiraIssues) {
+  const cloudId = cloudIdFromContext();
+  if (!cloudId) {
+    return { status: 'unavailable', reason: 'No cloudId in app context.' };
+  }
+  const byKey = new Map((jiraIssues || []).map((i) => [i.key, i]));
+  const targets = (issueKeys || []).filter((k) => byKey.get(k)?.id).slice(0, 10);
+  if (targets.length === 0) {
+    return { status: 'unavailable', reason: 'No release issue ids available.' };
+  }
+  const query = `query shipgate_jiraDependencies($id: ID!) {
+    jiraWorkItemHierarchy(id: $id, kinds: [PARENT, CHILD, BLOCKS, BLOCKED_BY, LINKED], first: 25) {
+      edges {
+        node {
+          ... on JiraWorkItem {
+            id
+            key
+            summary
+            status { name }
+          }
+        }
+      }
+      pageInfo { hasNextPage endCursor }
+    }
+  }`;
+  const hierarchies = [];
+  const errors = [];
+  for (const key of targets) {
+    const ari = `ari:cloud:jira:${cloudId}:issue/${byKey.get(key).id}`;
+    try {
+      const res = await api
+        .asUser()
+        .requestTeamworkGraph(query, { id: ari }, 'shipgate_jiraDependencies');
+      const data = await res.json();
+      if (data.errors && data.errors.length > 0) {
+        errors.push({ key, error: JSON.stringify(data.errors).slice(0, 300) });
+        continue;
+      }
+      const connection =
+        (data.data && data.data.jiraWorkItemHierarchy) || {};
+      hierarchies.push({
+        key,
+        ari,
+        related: (connection.edges || [])
+          .map((e) => e.node)
+          .filter(Boolean)
+          .map((n) => ({
+            id: n.id || null,
+            key: n.key || null,
+            summary: n.summary || null,
+            status: (n.status && n.status.name) || null,
+          })),
+        has_next_page: !!(connection.pageInfo && connection.pageInfo.hasNextPage),
+      });
+    } catch (error) {
+      errors.push({ key, error: String(error?.message || error) });
+    }
+  }
+  return {
+    status: errors.length === targets.length ? 'error' : 'ok',
+    query: 'jiraWorkItemHierarchy',
+    issues_queried: targets.length,
+    hierarchies,
+    ...(errors.length > 0 ? { errors } : {}),
+  };
+}
+
+export async function getReleaseDependencies(payload) {
+  return getReleaseDependenciesTool(payload, {
+    getAudit,
+    listAuditsByFixVersion,
+    listEvidence,
+    listGateResults,
+    fetchReleaseIssues,
+    fetchGraphHierarchy,
+  });
 }
 
 export async function llmSmokeTest() {
