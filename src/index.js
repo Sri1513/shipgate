@@ -63,6 +63,7 @@ import {
   validateRemediationAction as validateRemediationActionTool,
 } from './mcp/releaseTools.js';
 import { candidateProjectKey, normalizeFixVersion } from './mcp/versionResolve.js';
+import { runInlineAudit } from './mcp/inlineAudit.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -129,12 +130,48 @@ function storageReason(error) {
 // --- Rovo actions (shared with rovo:mcp) ---
 
 async function checkReleaseGateInner(payload) {
-  const { fixVersion } = await resolveFixVersionInput(payload);
+  const { fixVersion, projectKey } = await resolveFixVersionInput(payload);
   if (!fixVersion) {
     return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
   }
-  const audits = await listAuditsByFixVersion(fixVersion, 1);
-  const audit = audits && audits[0];
+  let audits = await listAuditsByFixVersion(fixVersion, 1);
+  let audit = audits && audits[0];
+  let inline = false;
+  if (!audit && payload?.inlineAudit !== false) {
+    // Audit-on-miss: Forge SQL is partitioned per installation, so an
+    // MCP-context database starts empty even when Console audits exist
+    // on the same site. Run a bounded inline audit (crawl + rules, no
+    // LLM) into this partition instead of returning empty UNKNOWN.
+    try {
+      const ran = await runInlineAudit(
+        { fixVersion, projectKey },
+        {
+          crawlFixVersion,
+          runRules,
+          createAudit,
+          updateAudit,
+          clearEvidence,
+          addEvidenceItem,
+          clearGateResults,
+          addGateResult,
+          saveAuditVisibility,
+        }
+      );
+      inline = true;
+      console.log(`check-release-gate inline audit ${ran.audit_id} verdict ${ran.verdict} evidence ${ran.evidence_count}`);
+      audits = await listAuditsByFixVersion(fixVersion, 1);
+      audit = audits && audits[0];
+    } catch (error) {
+      console.error('inline audit failed:', error?.message || error);
+      return {
+        verdict: 'UNKNOWN',
+        reason: `No stored audit in this partition and inline audit failed (${String(error?.message || error).slice(0, 200)}).`,
+        fixVersion,
+        blockers: [],
+        inline_audit_attempted: true,
+      };
+    }
+  }
   if (!audit) {
     return { verdict: 'UNKNOWN', reason: 'No audit found for that fixVersion.', fixVersion, blockers: [] };
   }
@@ -164,6 +201,7 @@ async function checkReleaseGateInner(payload) {
     fixVersion,
     audit_id: audit.audit_id,
     blockers,
+    ...(inline ? { inline_audit: true, llm_checks_run: false, note: 'Inline crawl+rules audit (MCP partition had no stored audit); Stage 3/4 LLM checks did not run, so READY is never returned inline.' } : {}),
   };
 }
 
