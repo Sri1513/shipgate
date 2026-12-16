@@ -389,7 +389,7 @@ resolver.define('getText', () => ({
 
 resolver.define('getConsoleContext', async (req) => {
   const projectKey =
-    req?.context?.extension?.project?.key || req?.payload?.projectKey || 'PAY';
+    req?.payload?.projectKey || req?.context?.extension?.project?.key || null;
   const accountId = req?.context?.accountId || null;
 
   await ensureSqlReady();

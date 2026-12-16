@@ -10,7 +10,7 @@
 //   After calling `startAudit`, this UI polls `getReport` every 2 seconds until
 //   `status` transitions from QUEUED -> RUNNING -> COMPLETE (or FAILED).
 
-import { invoke } from '@forge/bridge';
+import { invoke, view } from '@forge/bridge';
 import './styles.css';
 
 // Friendly display metadata for Stage 2 deterministic checks (R1-R6) and
@@ -34,7 +34,7 @@ const INJECTION_RE =
 
 // --- Application state ---
 const state = {
-  projectKey: 'PAY',
+  projectKey: '',
   accountId: null,
   versions: [],
   recentAudits: [],
@@ -743,7 +743,7 @@ async function refreshHistory() {
 
 async function startLiveAudit() {
   stopPolling();
-  const projectKey = el.projectKey.value.trim() || state.projectKey || 'PAY';
+  const projectKey = el.projectKey.value.trim() || state.projectKey;
   const fixVersion = el.fixVersion.value.trim();
   if (!fixVersion) {
     showToast('Please enter a Fix Version before starting an audit.', 'error');
@@ -978,8 +978,13 @@ el.graphSmokeBtn.addEventListener('click', async () => {
 
 async function bootstrap() {
   try {
-    const ctx = await invoke('getConsoleContext', {});
-    state.projectKey = ctx.projectKey || 'PAY';
+    let contextProjectKey = '';
+    try {
+      const viewContext = await view.getContext();
+      contextProjectKey = viewContext?.extension?.project?.key || '';
+    } catch (e) { /* resolver context fallback */ }
+    const ctx = await invoke('getConsoleContext', { projectKey: contextProjectKey });
+    state.projectKey = ctx.projectKey || contextProjectKey || '';
     state.accountId = ctx.accountId || null;
     state.versions = ctx.versions || [];
     state.recentAudits = ctx.recentAudits || [];
@@ -990,8 +995,6 @@ async function bootstrap() {
     el.projectKey.value = state.projectKey;
     if (state.versions.length > 0) {
       el.fixVersion.value = state.versions[0].name;
-    } else if (state.projectKey === 'SHIP') {
-      el.fixVersion.value = 'v0.5-predeploy-core';
     }
 
     renderPolicyPacks();
