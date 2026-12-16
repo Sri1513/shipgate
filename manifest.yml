@@ -47,12 +47,12 @@ modules:
     - key: shipgate-mcp
       name: ShipGate MCP
       tools:
-        - check-release-gate
-        - start-release-audit
         - get-audit-report
+        - check-release-gate
+        - inspect-evidence-item
+        - validate-remediation-action
         - list-release-audits
         - get-release-dependencies
-        - llm-smoke-test
   sql:
     - key: shipgate-ledger
       engine: mysql
@@ -132,6 +132,38 @@ modules:
           type: string
           required: false
           description: Optional Jira project key override, e.g. PAY.
+    - key: inspect-evidence-item
+      function: inspect-evidence-fn
+      name: Inspect Evidence Item
+      description: Returns one stored evidence item verbatim (excerpt, sha256, source) for an audit.
+      actionVerb: GET
+      inputs:
+        auditId:
+          title: Audit ID
+          type: string
+          required: true
+          description: Audit ID from List Release Audits or Start Release Audit.
+        evidenceId:
+          title: Evidence ID
+          type: string
+          required: true
+          description: Evidence label cited in the report, e.g. E3 or [E3].
+    - key: validate-remediation-action
+      function: validate-remediation-fn
+      name: Validate Remediation Action
+      description: Verdict-only safety check (SAFE, BLOCKED, or UNKNOWN) for a proposed rollback, hotfix, or containment action. Executes nothing.
+      actionVerb: GET
+      inputs:
+        proposedAction:
+          title: Proposed Action
+          type: string
+          required: true
+          description: The proposed remediation in plain text, e.g. "Disable the payments-v2 feature flag" or "Roll back to the previous binary; no schema migration ran".
+        auditId:
+          title: Audit ID
+          type: string
+          required: false
+          description: Optional audit to clear the action against; must exist and be COMPLETE for a SAFE verdict.
     - key: llm-smoke-test
       function: llm-smoke-test-fn
       name: LLM Smoke Test
@@ -172,6 +204,10 @@ modules:
       handler: index.listReleaseAudits
     - key: get-release-deps-fn
       handler: index.getReleaseDependencies
+    - key: inspect-evidence-fn
+      handler: index.inspectEvidenceItem
+    - key: validate-remediation-fn
+      handler: index.validateRemediationAction
     - key: llm-smoke-test-fn
       handler: index.llmSmokeTest
     - key: graph-smoke-test-fn

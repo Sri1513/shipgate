@@ -123,6 +123,22 @@ async function ensureRawExcerptColumn() {
   return true;
 }
 
+// True when a Forge SQL error means "this table does not exist yet"
+// (fresh installation whose schema was never created). Forge/MySQL
+// surface this in more than one shape — an error code, a numeric
+// errno (1146), or only the message text — so check all three.
+export function isNoSuchTableError(error) {
+  if (!error) return false;
+  if (error.code === 'ER_NO_SUCH_TABLE') return true;
+  if (Number(error.errno) === 1146) return true;
+  const message = String(error.message || error);
+  return (
+    message.includes('ER_NO_SUCH_TABLE') ||
+    /table\s+['`][^'`]+['`]\s+doesn't exist/i.test(message) ||
+    /table\s+['`][^'`]+['`]\s+does not exist/i.test(message)
+  );
+}
+
 // Runs every CREATE TABLE via executeDDL, then the v002 column step,
 // then proves each table is queryable with a COUNT(*). Safe to re-run.
 // Returns per-table row counts (0 on a fresh install) so the caller
@@ -138,4 +154,73 @@ export async function runMigrations() {
   }
   const rawExcerptAdded = await ensureRawExcerptColumn();
   return { version: MIGRATION_VERSION, tables, rawExcerptAdded };
+}
+
+// --- ensureSchema: create the schema before first use, once ---
+//
+// Root cause this fixes: runMigrations was only reached from the
+// console resolver (ensureSqlReady / manual Run Migrations), so a
+// fresh installation hit through rovo:mcp / Rovo actions first —
+// before anyone opened the Console — failed every read with
+// ER_NO_SUCH_TABLE (`audits` doesn't exist) and surfaced as
+// MCP_OPERATION_FAILED. Every MCP/read handler now awaits
+// ensureSchema() before touching a table.
+//
+// Idempotent twice over: runMigrations itself is CREATE TABLE IF
+// NOT EXISTS, and the in-flight promise is cached per function
+// instance, so concurrent handlers share one migration run and
+// later handlers on a warm instance skip it entirely. A failed run
+// clears the cache so the next handler retries instead of replaying
+// the same rejection forever. The optional runner parameter exists
+// for offline tests; production callers pass nothing.
+let schemaPromise = null;
+
+export function ensureSchema(runner = runMigrations) {
+  if (!schemaPromise) {
+    schemaPromise = Promise.resolve()
+      .then(runner)
+      .catch((error) => {
+        schemaPromise = null;
+        throw error;
+      });
+  }
+  return schemaPromise;
+}
+
+// Forget the cached migration run. Used by the ER_NO_SUCH_TABLE
+// retry below (schema may have been created in a different
+// installation database than the one this instance migrated) and
+// by tests.
+export function resetSchemaCache() {
+  schemaPromise = null;
+}
+
+// Run a read operation with the schema guaranteed first. If the
+// operation (or the schema check itself) still hits
+// ER_NO_SUCH_TABLE — e.g. this warm instance migrated a different
+// installation DB, or a table was dropped after the cached run —
+// force one fresh migration run and retry the operation exactly
+// once. Any other error, and a second failure, propagates to the
+// caller, whose job is to fail soft (UNKNOWN/empty) rather than
+// throw MCP_OPERATION_FAILED at an MCP client. The optional deps
+// exist for offline tests; production callers pass nothing.
+export async function runWithSchemaRetry(operation, deps = {}) {
+  const ensure = deps.ensureSchema || ensureSchema;
+  const migrate =
+    deps.runMigrations ||
+    (async () => {
+      resetSchemaCache();
+      return ensureSchema();
+    });
+  try {
+    await ensure();
+    return await operation();
+  } catch (error) {
+    if (!isNoSuchTableError(error)) throw error;
+    console.log(
+      'runWithSchemaRetry: ER_NO_SUCH_TABLE — running migrations and retrying once'
+    );
+    await migrate();
+    return operation();
+  }
 }

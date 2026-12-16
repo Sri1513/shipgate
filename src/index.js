@@ -13,7 +13,7 @@ import { chat } from '@forge/llm';
 import Resolver from '@forge/resolver';
 import { sql } from '@forge/sql';
 import api, { route, getAppContext } from '@forge/api';
-import { runMigrations } from './storage/migrations.js';
+import { ensureSchema, runMigrations, runWithSchemaRetry } from './storage/migrations.js';
 import {
   createAudit,
   getAudit,
@@ -26,6 +26,7 @@ import {
   listWaivers,
   listWaiversForFixVersion,
   addGateResult,
+  getEvidenceItem,
   listGateResults,
   clearGateResults,
   expireWaivers as expireLapsedWaivers,
@@ -57,7 +58,9 @@ import { listAgents } from './agents/agentRegistry.js';
 import { getAgentConfig, setAgentConfig } from './agents/agentConfig.js';
 import {
   getReleaseDependencies as getReleaseDependenciesTool,
+  inspectEvidenceItem as inspectEvidenceItemTool,
   listReleaseAudits as listReleaseAuditsTool,
+  validateRemediationAction as validateRemediationActionTool,
 } from './mcp/releaseTools.js';
 import { candidateProjectKey, normalizeFixVersion } from './mcp/versionResolve.js';
 
@@ -100,9 +103,32 @@ async function resolveFixVersionInput(payload) {
   return { fixVersion: resolved.fixVersion, projectKey, requestedFixVersion: requested };
 }
 
-// --- Rovo actions (shared with rovo:mcp later) ---
+// --- Read-handler schema guard ---
+//
+// Every MCP/Rovo read handler runs through readWithSchema: the
+// schema is created first (ensureSchema, cached per instance), an
+// ER_NO_SUCH_TABLE still surfacing after that triggers one forced
+// migration + retry, and any remaining failure fails soft to the
+// handler's UNKNOWN/empty shape instead of throwing
+// MCP_OPERATION_FAILED at an MCP client. UNKNOWN is fail-closed:
+// an agent must never read a storage failure as a passing gate.
+async function readWithSchema(operation, fallback) {
+  try {
+    return await runWithSchemaRetry(operation);
+  } catch (error) {
+    console.error('read handler failed soft:', error?.message || error);
+    return fallback(error);
+  }
+}
 
-export async function checkReleaseGate(payload) {
+function storageReason(error) {
+  const detail = String(error?.message || error || 'unknown error').slice(0, 200);
+  return `Release evidence storage is unavailable (${detail}); verdict UNKNOWN until it can be read.`;
+}
+
+// --- Rovo actions (shared with rovo:mcp) ---
+
+async function checkReleaseGateInner(payload) {
   const { fixVersion } = await resolveFixVersionInput(payload);
   if (!fixVersion) {
     return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
@@ -141,7 +167,20 @@ export async function checkReleaseGate(payload) {
   };
 }
 
+export async function checkReleaseGate(payload) {
+  return readWithSchema(
+    () => checkReleaseGateInner(payload),
+    (error) => ({
+      verdict: 'UNKNOWN',
+      reason: storageReason(error),
+      fixVersion: payload?.fixVersion || null,
+      blockers: [],
+    })
+  );
+}
+
 export async function startReleaseAudit(payload) {
+  await ensureSchema();
   const { fixVersion, projectKey, requestedFixVersion } = await resolveFixVersionInput(payload);
   const auditId = `spike-${Date.now()}`;
   // Row first, so the Console can poll audits.status from t=0.
@@ -154,7 +193,7 @@ export async function startReleaseAudit(payload) {
   return { audit_id: auditId, projectKey, fixVersion, requestedFixVersion, status: 'QUEUED', jobId };
 }
 
-export async function getAuditReport(payload) {
+async function getAuditReportInner(payload) {
   const auditId = payload?.auditId || null;
   const audit = auditId ? await getAudit(auditId) : null;
   if (!audit) {
@@ -201,6 +240,22 @@ export async function getAuditReport(payload) {
   };
 }
 
+export async function getAuditReport(payload) {
+  return readWithSchema(
+    () => getAuditReportInner(payload),
+    (error) => ({
+      audit_id: payload?.auditId || null,
+      status: 'UNKNOWN',
+      verdict: 'UNKNOWN',
+      reason: storageReason(error),
+      evidence_count: 0,
+      evidence: [],
+      checks: [],
+      waivers: [],
+    })
+  );
+}
+
 // --- Read-only MCP discovery + dependency tools ---
 // list_release_audits: discover audited releases without knowing an
 // audit_id. get_release_dependencies: typed issue-link edges, bundle
@@ -209,7 +264,61 @@ export async function getAuditReport(payload) {
 // read:graph:issue:jira already declared).
 
 export async function listReleaseAudits(payload) {
-  return listReleaseAuditsTool(payload, { listRecentAudits, listEvidence });
+  return readWithSchema(
+    () => listReleaseAuditsTool(payload, { listRecentAudits, listEvidence }),
+    (error) => ({
+      verdict: 'UNKNOWN',
+      reason: storageReason(error),
+      audits: [],
+      count: 0,
+      project_key_filter: payload?.projectKey
+        ? String(payload.projectKey).trim().toUpperCase()
+        : null,
+      scanned: 0,
+    })
+  );
+}
+
+// inspect_evidence_item: one stored [E#] item verbatim (excerpt,
+// sha256, source). Read-only DAL lookup via the tool module.
+export async function inspectEvidenceItem(payload) {
+  return readWithSchema(
+    () => inspectEvidenceItemTool(payload, { getEvidenceItem }),
+    (error) => ({
+      found: false,
+      verdict: 'UNKNOWN',
+      reason: storageReason(error),
+      audit_id: payload?.auditId || null,
+      evidence_id: payload?.evidenceId || null,
+      read_only: true,
+    })
+  );
+}
+
+// validate_remediation_action: deterministic verdict-only check of
+// a proposed live remediation. Executes nothing, writes nothing;
+// the optional auditId is read (never modified) to clear the action
+// against that audit's evidence.
+export async function validateRemediationAction(payload) {
+  return readWithSchema(
+    () => validateRemediationActionTool(payload, { getAudit }),
+    async (error) => {
+      // Storage failure must not soften a destructive proposal to
+      // UNKNOWN: re-run the deterministic check without the audit
+      // lookup and keep BLOCKED. Anything else stays UNKNOWN —
+      // a SAFE that needed audit evidence cannot be granted here.
+      const pure = await validateRemediationActionTool(payload, {});
+      if (pure.verdict === 'BLOCKED') return pure;
+      return {
+        verdict: 'UNKNOWN',
+        reasons: [storageReason(error)],
+        matched_patterns: pure.matched_patterns || [],
+        audit_id: payload?.auditId || null,
+        read_only: true,
+        executes_nothing: true,
+      };
+    }
+  );
 }
 
 async function fetchReleaseIssues(projectKey, fixVersion) {
@@ -316,14 +425,23 @@ async function fetchGraphHierarchy(issueKeys, jiraIssues) {
 }
 
 export async function getReleaseDependencies(payload) {
-  return getReleaseDependenciesTool(payload, {
-    getAudit,
-    listAuditsByFixVersion,
-    listEvidence,
-    listGateResults,
-    fetchReleaseIssues,
-    fetchGraphHierarchy,
-  });
+  return readWithSchema(
+    () =>
+      getReleaseDependenciesTool(payload, {
+        getAudit,
+        listAuditsByFixVersion,
+        listEvidence,
+        listGateResults,
+        fetchReleaseIssues,
+        fetchGraphHierarchy,
+      }),
+    (error) => ({
+      verdict: 'UNKNOWN',
+      reason: storageReason(error),
+      audit_id: payload?.auditId || null,
+      fix_version: payload?.fixVersion || null,
+    })
+  );
 }
 
 export async function llmSmokeTest() {
@@ -394,6 +512,7 @@ export async function auditOrchestrator(event) {
   const body = event?.body || {};
   const { auditId, fixVersion, projectKey } = body;
   console.log('audit-orchestrator received', JSON.stringify(body));
+  await ensureSchema();
   const existing = auditId ? await getAudit(auditId) : null;
   if (existing && existing.status === 'COMPLETE') {
     // Idempotent: a retried event for a finished audit is a no-op.
@@ -499,14 +618,8 @@ export async function expireWaivers() {
 // Auto-initialize Forge SQL tables on a brand-new site install so judges
 // never hit "Table doesn't exist" errors before clicking Run Migrations.
 async function ensureSqlReady() {
-  try {
-    await listRecentAudits(1);
-    return true;
-  } catch {
-    console.log('ensureSqlReady: initializing Forge SQL tables on first use');
-    await runMigrations();
-    return true;
-  }
+  await ensureSchema();
+  return true;
 }
 
 // Fetch Fix Versions for the currently open Jira project using the signed-in
