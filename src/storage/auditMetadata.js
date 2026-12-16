@@ -25,8 +25,16 @@ export function buildVisibilityNotice({ truncated = false, skippedItems = [] } =
   if (!truncated && skipped.length === 0) return null;
 
   const parts = [];
-  if (skipped.length > 0) {
-    parts.push(`${skipped.length} linked item(s) could not be read under app permissions or fetch limits`);
+  // Discovery entries are not unreadable items — the assumed
+  // Confluence space was empty and a text-search fallback ran (or
+  // failed). Name that plainly instead of counting it as skipped.
+  const discovery = skipped.filter((s) => s && s.kind === 'CONFLUENCE_DISCOVERY');
+  const unreadable = skipped.filter((s) => !s || s.kind !== 'CONFLUENCE_DISCOVERY');
+  for (const entry of discovery) {
+    parts.push(`Confluence discovery: ${entry.reason}`);
+  }
+  if (unreadable.length > 0) {
+    parts.push(`${unreadable.length} linked item(s) could not be read under app permissions or fetch limits`);
   }
   if (truncated) {
     parts.push('crawl reached the hard safety cap (150 issues or 25 Confluence pages)');
