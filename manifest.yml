@@ -12,6 +12,8 @@ modules:
         - check-release-gate
         - start-release-audit
         - get-audit-report
+        - list-release-audits
+        - get-release-dependencies
         - llm-smoke-test
         - graph-smoke-test
       skills:
@@ -48,6 +50,8 @@ modules:
         - check-release-gate
         - start-release-audit
         - get-audit-report
+        - list-release-audits
+        - get-release-dependencies
         - llm-smoke-test
   sql:
     - key: shipgate-ledger
@@ -91,6 +95,43 @@ modules:
           type: string
           required: true
           description: The Fix Version to check, e.g. v2.4.0.
+    - key: list-release-audits
+      function: list-release-audits-fn
+      name: List Release Audits
+      description: Lists recent release audits with project, Fix Version, verdict, and evidence count.
+      actionVerb: GET
+      inputs:
+        projectKey:
+          title: Project Key
+          type: string
+          required: false
+          description: Optional Jira project key filter, e.g. PAY.
+        limit:
+          title: Limit
+          type: integer
+          required: false
+          description: Maximum audits to return, 1 to 50, default 15.
+    - key: get-release-dependencies
+      function: get-release-deps-fn
+      name: Get Release Dependencies
+      description: Returns structured issue-link, cross-project, page, and Teamwork Graph dependencies for a release audit.
+      actionVerb: GET
+      inputs:
+        auditId:
+          title: Audit ID
+          type: string
+          required: false
+          description: Audit ID from List Release Audits or Start Release Audit.
+        fixVersion:
+          title: Fix Version
+          type: string
+          required: false
+          description: Fix Version to resolve to its latest audit when no auditId is given.
+        projectKey:
+          title: Project Key
+          type: string
+          required: false
+          description: Optional Jira project key override, e.g. PAY.
     - key: llm-smoke-test
       function: llm-smoke-test-fn
       name: LLM Smoke Test
@@ -127,6 +168,10 @@ modules:
       handler: index.getAuditReport
     - key: check-release-gate-fn
       handler: index.checkReleaseGate
+    - key: list-release-audits-fn
+      handler: index.listReleaseAudits
+    - key: get-release-deps-fn
+      handler: index.getReleaseDependencies
     - key: llm-smoke-test-fn
       handler: index.llmSmokeTest
     - key: graph-smoke-test-fn
