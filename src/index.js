@@ -59,15 +59,15 @@ import {
   getReleaseDependencies as getReleaseDependenciesTool,
   listReleaseAudits as listReleaseAuditsTool,
 } from './mcp/releaseTools.js';
+import { candidateProjectKey, normalizeFixVersion } from './mcp/versionResolve.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
 // Infer projectKey when a caller (such as Rovo Chat or an MCP client) passes
 // only fixVersion. Prevents "Payments API v2.4.0" from defaulting to SHIP.
 function inferProjectKey(fixVersion, explicitProjectKey) {
-  if (explicitProjectKey && String(explicitProjectKey).trim()) {
-    return String(explicitProjectKey).trim();
-  }
+  const candidate = candidateProjectKey(fixVersion, explicitProjectKey);
+  if (candidate) return candidate;
   const fv = String(fixVersion || '').trim();
   if (/^(payments|pay)\b/i.test(fv)) {
     return 'PAY';
@@ -75,10 +75,35 @@ function inferProjectKey(fixVersion, explicitProjectKey) {
   return 'SHIP';
 }
 
+// Resolve agent-supplied version names ("MOBL Version 1.0") against the
+// project's actual Jira version list; exact match, then suffix match,
+// then strip a known project-key prefix. Best-effort: any fetch failure
+// still gets the prefix strip, never blocks the audit.
+async function resolveFixVersionInput(payload) {
+  const requested = payload?.fixVersion || null;
+  const projectKey = inferProjectKey(requested, payload?.projectKey);
+  let versionNames = [];
+  try {
+    const res = await api.asApp().requestJira(
+      route`/rest/api/3/project/${projectKey}/versions`, {});
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) versionNames = data.map((v) => v && v.name).filter(Boolean);
+    }
+  } catch (err) {
+    console.log(`resolveFixVersionInput(${projectKey}) version fetch skipped:`, err?.message || err);
+  }
+  const resolved = normalizeFixVersion(requested, projectKey, versionNames);
+  if (resolved.normalized) {
+    console.log(`fixVersion normalized: "${requested}" -> "${resolved.fixVersion}" (project ${projectKey})`);
+  }
+  return { fixVersion: resolved.fixVersion, projectKey, requestedFixVersion: requested };
+}
+
 // --- Rovo actions (shared with rovo:mcp later) ---
 
 export async function checkReleaseGate(payload) {
-  const fixVersion = payload?.fixVersion || null;
+  const { fixVersion } = await resolveFixVersionInput(payload);
   if (!fixVersion) {
     return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
   }
@@ -117,8 +142,7 @@ export async function checkReleaseGate(payload) {
 }
 
 export async function startReleaseAudit(payload) {
-  const fixVersion = payload?.fixVersion || null;
-  const projectKey = inferProjectKey(fixVersion, payload?.projectKey);
+  const { fixVersion, projectKey, requestedFixVersion } = await resolveFixVersionInput(payload);
   const auditId = `spike-${Date.now()}`;
   // Row first, so the Console can poll audits.status from t=0.
   await createAudit({ auditId, fixVersion });
@@ -127,7 +151,7 @@ export async function startReleaseAudit(payload) {
     body: { auditId, fixVersion, projectKey },
   });
   console.log(`start-release-audit: queued ${auditId} (project ${projectKey}) as job ${jobId}`);
-  return { audit_id: auditId, projectKey, status: 'QUEUED', jobId };
+  return { audit_id: auditId, projectKey, fixVersion, requestedFixVersion, status: 'QUEUED', jobId };
 }
 
 export async function getAuditReport(payload) {
