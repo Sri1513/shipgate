@@ -232,10 +232,8 @@ permissions:
   scopes:
     - read:jira-work
     - read:jira-user
-    - write:jira-work
     - read:confluence-content.all
     - read:confluence-space.summary
-    - write:confluence-content
     - search:confluence
     - read:graph:issue:jira
     - read:graph:page:confluence
