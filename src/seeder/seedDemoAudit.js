@@ -75,6 +75,7 @@ export async function seedDemoScenario({
   await dal.createAudit({
     auditId,
     fixVersion: bundle.fixVersion,
+    projectKey: 'PAY',
     bundleSha256: bundle.bundleSha256,
   });
   await dal.updateAudit(auditId, { status: 'RUNNING' });

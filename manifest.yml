@@ -93,6 +93,11 @@ modules:
           type: string
           required: true
           description: The Fix Version to check, e.g. v2.4.0.
+        projectKey:
+          title: Project Key
+          type: string
+          required: false
+          description: Optional Jira project key and Confluence space key (e.g. PAY or SHIP). Required when the Fix Version name alone does not identify the project.
     - key: list-release-audits
       function: list-release-audits-fn
       name: List Release Audits

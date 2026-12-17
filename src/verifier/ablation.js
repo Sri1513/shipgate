@@ -17,8 +17,7 @@ import { verifyLlmClaims } from './forensicVerifier.js';
 function computeBundleSha256(items = []) {
   const hashes = (items || [])
     .map((it) => it?.sha256)
-    .filter(Boolean)
-    .sort();
+    .filter(Boolean);
   return sha256Hex(canonical(hashes));
 }
 

@@ -231,7 +231,7 @@ function checkCrossVersion(items, fixVersion) {
   const drifted = issues.filter((it) => {
     if (isDone(it.content.status)) return false;
     const versions = it.content.fixVersions || [];
-    return versions.length > 0 && versions.some((v) => v !== fixVersion);
+    return versions.length > 0 && !versions.includes(fixVersion);
   });
   if (drifted.length === 0) {
     return result('R4-cross-version', 'READY', 'No open issue is scheduled for another version.', []);
@@ -301,6 +301,28 @@ function checkExpiredWaiver(waivers, now) {
     'R6-expired-waiver',
     'BLOCKED',
     `Expired waiver(s) still ACTIVE: ${ids}.`,
+    []
+  );
+}
+
+// Partial-visibility guard: a truncated crawl or skipped linked
+// issue/page/remotelink means unseen evidence could hide a blocker,
+// so the audit must never roll up to READY. CONFLUENCE_DISCOVERY is
+// informational (fallback notice), not missing evidence.
+export function partialVisibilityCheck({ truncated = false, skippedItems = [] } = {}) {
+  const missing = (skippedItems || []).filter(
+    (s) => s && ['ISSUE', 'CONFLUENCE_PAGE', 'REMOTELINK', 'CONFLUENCE_SEARCH'].includes(s.kind)
+  );
+  if (!truncated && missing.length === 0) return null;
+  const parts = [];
+  if (truncated) parts.push('crawl hit a size cap (150 issues / 25 pages)');
+  if (missing.length > 0) {
+    parts.push(`${missing.length} linked item(s) unreadable: ${missing.slice(0, 5).map((s) => `${s.kind} ${s.id}`).join(', ')}`);
+  }
+  return result(
+    'R7-partial-visibility',
+    'UNKNOWN',
+    `Partial visibility — ${parts.join('; ')}. Unseen evidence could hide a blocker, so READY cannot be proven.`,
     []
   );
 }

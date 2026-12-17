@@ -32,7 +32,7 @@ export function inlineVerdict(ruleResults) {
 export async function runInlineAudit({ fixVersion, projectKey }, deps) {
   const now = deps.now || Date.now;
   const auditId = `mcp-${now()}`;
-  await deps.createAudit({ auditId, fixVersion });
+  await deps.createAudit({ auditId, fixVersion, projectKey });
   try {
     await deps.updateAudit(auditId, { status: 'RUNNING' });
     const result = await deps.crawlFixVersion({ fixVersion, projectKey });
@@ -46,7 +46,12 @@ export async function runInlineAudit({ fixVersion, projectKey }, deps) {
         skippedItems: result.skippedItems || [],
       });
     }
-    const { results } = deps.runRules(result.items || [], { fixVersion, waivers: [] });
+    const { results: ruleResults } = deps.runRules(result.items || [], { fixVersion, waivers: [] });
+    const results = [...ruleResults];
+    if (deps.partialVisibilityCheck) {
+      const partial = deps.partialVisibilityCheck(result);
+      if (partial) results.push(partial);
+    }
     const verdict = inlineVerdict(results);
     await deps.clearGateResults(auditId);
     for (const r of results) {

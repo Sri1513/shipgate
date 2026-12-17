@@ -14,7 +14,7 @@
 //   ON UPDATE CURRENT_TIMESTAMP on updated_at.
 import { sql } from '@forge/sql';
 
-export const MIGRATION_VERSION = 2;
+export const MIGRATION_VERSION = 3;
 
 const TABLES = {
   audits: `CREATE TABLE IF NOT EXISTS \`audits\` (
@@ -107,6 +107,21 @@ const TABLES = {
 // inspect_evidence_item could only see the 500-char summary, and any
 // quote past char 500 would fail or be missed. Idempotent: the column
 // is added only when INFORMATION_SCHEMA says it is missing.
+// v003: audits.project_key — verdicts/waivers are scoped per project;
+// same Fix Version name in two projects previously collided.
+async function ensureProjectKeyColumn() {
+  const check = await sql.executeRaw(
+    `SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.COLUMNS ` +
+      `WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'audits' ` +
+      `AND COLUMN_NAME = 'project_key'`
+  );
+  const exists = check.rows && check.rows[0] ? Number(check.rows[0].n) > 0 : false;
+  if (exists) return false;
+  await sql.executeDDL('ALTER TABLE `audits` ADD COLUMN `project_key` VARCHAR(32)');
+  console.log('migration v3: added audits.project_key');
+  return true;
+}
+
 async function ensureRawExcerptColumn() {
   const check = await sql.executeRaw(
     `SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.COLUMNS ` +
@@ -153,7 +168,8 @@ export async function runMigrations() {
     tables.push({ table: name, rows: n });
   }
   const rawExcerptAdded = await ensureRawExcerptColumn();
-  return { version: MIGRATION_VERSION, tables, rawExcerptAdded };
+  const projectKeyAdded = await ensureProjectKeyColumn();
+  return { version: MIGRATION_VERSION, tables, rawExcerptAdded, projectKeyAdded };
 }
 
 // --- ensureSchema: create the schema before first use, once ---

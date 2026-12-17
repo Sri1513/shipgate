@@ -216,7 +216,7 @@ export async function getReleaseDependencies(payload, deps) {
   if (payload?.auditId) {
     audit = await deps.getAudit(payload.auditId);
   } else if (payload?.fixVersion) {
-    const audits = (await deps.listAuditsByFixVersion(payload.fixVersion, 1)) || [];
+    const audits = (await deps.listAuditsByFixVersion(payload.fixVersion, 1, payload.projectKey || null)) || [];
     audit = audits[0] || null;
   }
   if (!audit) {
