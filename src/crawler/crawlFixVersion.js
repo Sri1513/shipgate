@@ -125,7 +125,20 @@ function pageIdFromUrl(url) {
   return m ? m[1] : null;
 }
 
-async function searchConfluencePages(spaceKey) {
+async function mapConcurrent(values, limit, fn) {
+  const out = new Array(values.length);
+  let next = 0;
+  async function worker() {
+    while (next < values.length) {
+      const i = next++;
+      out[i] = await fn(values[i], i);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, values.length) }, worker));
+  return out;
+}
+
+async function searchConfluencePages(spaceKey, skippedItems = []) {
   // The query: option is sent UNENCODED by the Forge proxy, and the raw
   // spaces in CQL break the request (HTTP 400). Inline the query string
   // in the route instead — the route tag encodeURIComponent()s it.
@@ -133,9 +146,21 @@ async function searchConfluencePages(spaceKey) {
   // expand=body.storage: the search endpoint returns each page WITH its
   // body, so no per-page /content/{id} fetch is needed (that endpoint
   // 401s under asApp; the search endpoint does not).
-  const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
-  if (!res.ok) throw new Error(`Confluence search failed: HTTP ${res.status}`);
-  return res.json();
+  // Fail-soft: Jira-only installs / missing space / no Confluence
+  // permission must degrade doc checks to UNKNOWN, not kill the
+  // whole audit. limit+1 so an over-cap space is detected as
+  // truncated instead of silently judging a 25-page subset.
+  try {
+    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES + 1}&expand=body.storage`, {});
+    if (!res.ok) {
+      skippedItems.push({ kind: 'CONFLUENCE_SEARCH', id: spaceKey, reason: `HTTP ${res.status}` });
+      return { results: [] };
+    }
+    return res.json();
+  } catch (error) {
+    skippedItems.push({ kind: 'CONFLUENCE_SEARCH', id: spaceKey, reason: error.message });
+    return { results: [] };
+  }
 }
 
 // CQL phrase term: strip characters that would break out of the
@@ -184,7 +209,7 @@ async function searchConfluencePagesFallback(terms, skippedItems) {
   const cql = buildFallbackCql(terms);
   if (!cql) return { results: [] };
   try {
-    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
+    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES + 1}&expand=body.storage`, {});
     if (!res.ok) {
       console.log(`confluence fallback search failed: HTTP ${res.status} — no fallback pages`);
       skippedItems.push({ kind: 'CONFLUENCE_DISCOVERY', id: 'fallback', reason: `text-search fallback failed: HTTP ${res.status}` });
@@ -205,7 +230,7 @@ async function searchConfluencePagesByIds(ids, skippedItems) {
   if (!ids || ids.length === 0) return { results: [] };
   const cql = `type=page AND id in (${ids.join(',')})`;
   try {
-    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES}&expand=body.storage`, {});
+    const res = await api.asApp().requestConfluence(route`/wiki/rest/api/content/search?cql=${cql}&limit=${MAX_PAGES + 1}&expand=body.storage`, {});
     if (!res.ok) {
       console.log(`confluence id-search failed: HTTP ${res.status} — skipping remotelink pages`);
       skippedItems.push({ kind: 'CONFLUENCE_PAGE', id: ids.join(','), reason: `HTTP ${res.status}` });
@@ -308,7 +333,9 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   let truncated = false;
 
   // --- Level 1: issues carrying the Fix Version (paged, cap 150) ---
-  const jql = `project = ${projectKey} AND fixVersion = "${fixVersion}" ORDER BY key ASC`;
+  const safeProject = String(projectKey || '').replace(/[^A-Za-z0-9_]/g, '');
+  const safeVersion = String(fixVersion || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const jql = `project = ${safeProject} AND fixVersion = "${safeVersion}" ORDER BY key ASC`;
   // Token pagination (the /search/jql endpoint returns no total).
   let nextPageToken = null;
   let isLast = false;
@@ -340,15 +367,20 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
     }
   }
   const level2 = [];
-  for (const key of linkedKeys) {
-    if (level1.length + level2.length >= MAX_ISSUES) {
-      truncated = true;
-      break;
+  const level2Keys = linkedKeys.slice(0, Math.max(0, MAX_ISSUES - level1.length));
+  if (level2Keys.length < linkedKeys.length) truncated = true;
+  const fetchedLevel2 = await mapConcurrent(level2Keys, 10, async (key) => {
+    try {
+      return { key, fetched: await getJiraIssue(key) };
+    } catch (error) {
+      // One linked issue 429/500 must not kill the whole audit.
+      return { key, fetched: { skipped: true, status: error.message } };
     }
-    const fetched = await getJiraIssue(key);
+  });
+  for (const { key, fetched } of fetchedLevel2) {
     if (fetched.skipped) {
-      console.log(`linked issue ${key} skipped: HTTP ${fetched.status}`);
-      skippedItems.push({ kind: 'ISSUE', id: key, reason: `HTTP ${fetched.status}` });
+      console.log(`linked issue ${key} skipped: ${fetched.status}`);
+      skippedItems.push({ kind: 'ISSUE', id: key, reason: /^\d+$/.test(String(fetched.status)) ? `HTTP ${fetched.status}` : String(fetched.status) });
       continue;
     }
     level2.push(fetched.issue);
@@ -360,9 +392,12 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   // issue but cannot be fetched by id.
   const remoteLinksByKey = {};
   const linkedPageIds = new Set();
-  for (const issue of level1) {
-    const links = await getRemoteLinks(issue.key, skippedItems);
-    remoteLinksByKey[issue.key] = links;
+  const remoteLinkResults = await mapConcurrent(level1, 10, async (issue) => ({
+    key: issue.key,
+    links: await getRemoteLinks(issue.key, skippedItems),
+  }));
+  for (const { key, links } of remoteLinkResults) {
+    remoteLinksByKey[key] = links;
     for (const link of links) {
       const pageId = pageIdFromUrl(link.url);
       if (pageId) linkedPageIds.add(pageId);
@@ -375,7 +410,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
   const issueCount = level1.length + level2.length;
 
   // --- Confluence pages in the space (cap 25) ---
-  const search = await searchConfluencePages(spaceKey);
+  const search = await searchConfluencePages(spaceKey, skippedItems);
   let pages = (search.results || []).slice(0, MAX_PAGES);
   if ((search.results || []).length > MAX_PAGES) truncated = true;
   // Space key != project key (MOBL vs MD): zero pages would make
@@ -446,7 +481,7 @@ export async function crawlFixVersion({ fixVersion, projectKey = 'SHIP', conflue
     };
   });
   const bundleSha256 = sha256Hex(
-    canonical(items.map((it) => it.sha256).sort())
+    canonical(items.map((it) => it.sha256))
   );
 
   console.log(

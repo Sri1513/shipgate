@@ -46,10 +46,11 @@ export async function select(query) {
 // --- audits ---
 // status: QUEUED | RUNNING | COMPLETE | FAILED. The Console polls
 // audits.status (2s, Phase 1-2) until the consumer finishes.
-export async function createAudit({ auditId, fixVersion, bundleSha256 = null }) {
+export async function createAudit({ auditId, fixVersion, bundleSha256 = null, projectKey = null }) {
   return insert('audits', {
     audit_id: auditId,
     fix_version: fixVersion,
+    project_key: projectKey ? String(projectKey).trim().toUpperCase() : null,
     status: 'QUEUED',
     bundle_sha256: bundleSha256,
   });
@@ -70,10 +71,17 @@ export async function updateAudit(auditId, patch) {
   await update('audits', sets, `\`audit_id\` = ${esc(auditId)}`);
 }
 
-export async function listAuditsByFixVersion(fixVersion, limit = 10) {
+export async function listAuditsByFixVersion(fixVersion, limit = 10, projectKey = null) {
+  // Same Fix Version name in two projects must never share a verdict.
+  // Legacy rows (project_key NULL, pre-v3) are excluded when a project
+  // is known: an inline re-audit is safer than a wrong-project READY.
+  const projectClause = projectKey
+    ? `AND \`project_key\` = ${esc(String(projectKey).trim().toUpperCase())} `
+    : '';
+  const safeLimit = Math.max(1, Math.min(Math.trunc(Number(limit) || 10), 50));
   return select(
-    `SELECT * FROM \`audits\` WHERE \`fix_version\` = ${esc(fixVersion)} ` +
-      `ORDER BY \`created_at\` DESC LIMIT ${Number(limit)}`
+    `SELECT * FROM \`audits\` WHERE \`fix_version\` = ${esc(fixVersion)} ${projectClause}` +
+      `ORDER BY \`created_at\` DESC LIMIT ${safeLimit}`
   );
 }
 
@@ -232,13 +240,16 @@ export async function listWaivers(auditId) {
 // so subsequent re-audits carry forward active waivers (and detect expired
 // ones in R6) without Judge Sandbox (`demo-*`) waivers ever leaking into live
 // production release audits.
-export async function listWaiversForFixVersion(fixVersion, { includeDemo = false } = {}) {
+export async function listWaiversForFixVersion(fixVersion, { includeDemo = false, projectKey = null } = {}) {
   if (!fixVersion) return [];
   const demoFilter = includeDemo ? '' : " AND a.`audit_id` NOT LIKE 'demo-%'";
+  const projectFilter = projectKey
+    ? ` AND a.\`project_key\` = ${esc(String(projectKey).trim().toUpperCase())}`
+    : '';
   return select(
     `SELECT w.* FROM \`waivers\` w ` +
       `INNER JOIN \`audits\` a ON w.\`audit_id\` = a.\`audit_id\` ` +
-      `WHERE a.\`fix_version\` = ${esc(fixVersion)}${demoFilter} ` +
+      `WHERE a.\`fix_version\` = ${esc(fixVersion)}${demoFilter}${projectFilter} ` +
       `ORDER BY w.\`created_at\``
   );
 }

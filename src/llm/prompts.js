@@ -26,6 +26,11 @@ export const LLM_CHECK_IDS = [
 ];
 
 const PROMPT_EXCERPT_CAP = 2000;
+// Total envelope budget: per-item cap alone lets a 444-item bundle
+// build a ~900k-char prompt (context overflow / timeout / cost).
+// Shrink the per-item cap as item count grows so every [E#] stays
+// present but the whole envelope stays bounded.
+const PROMPT_ENVELOPE_BUDGET_CHARS = 60000;
 export const HAIKU_MAX_TOKENS = 2400;
 export const SONNET_MAX_TOKENS = 4096;
 const MAX_HAIKU_SIGNALS_IN_PROMPT = 24;
@@ -69,14 +74,19 @@ function formatBoundedHaikuSignals(haikuSignals) {
 // Supports both camelCase crawler items (evidenceId, rawExcerpt) and
 // snake_case Forge SQL rows (evidence_id, raw_excerpt).
 export function buildEvidenceXmlEnvelope(items = []) {
-  const blocks = (items || []).map((item, idx) => {
+  const list = items || [];
+  const perItemCap = Math.max(
+    100,
+    Math.min(PROMPT_EXCERPT_CAP, Math.floor(PROMPT_ENVELOPE_BUDGET_CHARS / Math.max(1, list.length)) - 90)
+  );
+  const blocks = list.map((item, idx) => {
     const id = item.evidenceId || item.evidence_id || `E${idx + 1}`;
     const kind = item.kind || 'UNKNOWN';
     const summary = item.summary || '';
     const fullText = item.rawExcerpt ?? item.raw_excerpt ?? summary;
     const cappedText =
-      String(fullText).length > PROMPT_EXCERPT_CAP
-        ? String(fullText).slice(0, PROMPT_EXCERPT_CAP)
+      String(fullText).length > perItemCap
+        ? String(fullText).slice(0, perItemCap)
         : String(fullText);
 
     return [

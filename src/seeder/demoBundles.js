@@ -107,7 +107,7 @@ function buildHashedBundle(rawItems) {
     sha256: hashItem(raw.content),
     content: raw.content,
   }));
-  const bundleSha256 = sha256Hex(canonical(items.map((it) => it.sha256).sort()));
+  const bundleSha256 = sha256Hex(canonical(items.map((it) => it.sha256)));
   return { items, bundleSha256 };
 }
 

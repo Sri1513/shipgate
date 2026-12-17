@@ -262,6 +262,7 @@ export const CANONICAL_CHECK_IDS = [
   'R4-cross-version',
   'R5-stub-runbook',
   'R6-expired-waiver',
+  'R7-partial-visibility',
   ...LLM_CHECK_IDS,
 ];
 

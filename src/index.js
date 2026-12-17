@@ -41,7 +41,7 @@ import {
   setActivePolicyPack,
 } from './storage/policyPacks.js';
 import { crawlFixVersion } from './crawler/crawlFixVersion.js';
-import { runRules } from './rules/ruleEngine.js';
+import { partialVisibilityCheck, runRules } from './rules/ruleEngine.js';
 import { runLlmStage } from './llm/llmStage.js';
 import {
   applyActiveWaivers,
@@ -152,8 +152,8 @@ async function checkReleaseGateInner(payload) {
   if (!fixVersion) {
     return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
   }
-  let audits = await listAuditsByFixVersion(fixVersion, 1);
-  let audit = audits && audits[0];
+  let audits = await listAuditsByFixVersion(fixVersion, 10, projectKey);
+  let audit = (audits || []).find((a) => a.status === 'COMPLETE') || null;
   let inline = false;
   if (!audit && payload?.inlineAudit !== false) {
     // Audit-on-miss: Forge SQL is partitioned per installation, so an
@@ -173,12 +173,13 @@ async function checkReleaseGateInner(payload) {
           clearGateResults,
           addGateResult,
           saveAuditVisibility,
+          partialVisibilityCheck,
         }
       );
       inline = true;
       console.log(`check-release-gate inline audit ${ran.audit_id} verdict ${ran.verdict} evidence ${ran.evidence_count}`);
-      audits = await listAuditsByFixVersion(fixVersion, 1);
-      audit = audits && audits[0];
+      audits = await listAuditsByFixVersion(fixVersion, 10, projectKey);
+      audit = (audits || []).find((a) => a.status === 'COMPLETE') || null;
     } catch (error) {
       console.error('inline audit failed:', error?.message || error);
       return {
@@ -191,10 +192,15 @@ async function checkReleaseGateInner(payload) {
     }
   }
   if (!audit) {
-    return { verdict: 'UNKNOWN', reason: 'No audit found for that fixVersion.', fixVersion, blockers: [] };
-  }
-  if (audit.status !== 'COMPLETE') {
-    return { verdict: 'UNKNOWN', reason: `Latest audit ${audit.audit_id} is ${audit.status}.`, fixVersion, blockers: [] };
+    const latest = audits && audits[0];
+    return {
+      verdict: 'UNKNOWN',
+      reason: latest
+        ? `Latest audit ${latest.audit_id} is ${latest.status}; no COMPLETE audit yet.`
+        : 'No audit found for that fixVersion in this project.',
+      fixVersion,
+      blockers: [],
+    };
   }
   const checks = await listGateResults(audit.audit_id);
   const blockers = checks
@@ -241,13 +247,23 @@ export async function startReleaseAudit(payload) {
   if (!authorization.authorized) {
     return { audit_id: null, projectKey, fixVersion, requestedFixVersion, status: 'UNKNOWN', verdict: 'UNKNOWN', reason: `Not authorized: ${authorization.reason}` };
   }
+  if (!fixVersion || !String(fixVersion).trim()) {
+    return { audit_id: null, projectKey, fixVersion: null, requestedFixVersion, status: 'UNKNOWN', verdict: 'UNKNOWN', reason: 'No fixVersion given.' };
+  }
   const auditId = `spike-${Date.now()}`;
   // Row first, so the Console can poll audits.status from t=0.
-  await createAudit({ auditId, fixVersion });
+  await createAudit({ auditId, fixVersion, projectKey });
   const queue = new Queue({ key: AUDIT_QUEUE_KEY });
-  const { jobId } = await queue.push({
-    body: { auditId, fixVersion, projectKey },
-  });
+  let jobId;
+  try {
+    ({ jobId } = await queue.push({
+      body: { auditId, fixVersion, projectKey },
+    }));
+  } catch (error) {
+    // Never leave a QUEUED row nobody will process.
+    await updateAudit(auditId, { status: 'FAILED' }).catch(() => {});
+    throw error;
+  }
   console.log(`start-release-audit: queued ${auditId} (project ${projectKey}) as job ${jobId}`);
   return { audit_id: auditId, projectKey, fixVersion, requestedFixVersion, status: 'QUEUED', jobId };
 }
@@ -274,7 +290,7 @@ async function getAuditReportInner(payload) {
   // that flipped checks to CONDITIONAL on re-audit.
   let waivers = auditWaivers;
   if (!String(auditId).startsWith('demo-') && audit.fix_version) {
-    const versionWaivers = await listWaiversForFixVersion(audit.fix_version);
+    const versionWaivers = await listWaiversForFixVersion(audit.fix_version, { projectKey: audit.project_key || null });
     const byId = new Map();
     for (const w of [...(versionWaivers || []), ...(auditWaivers || [])]) {
       if (w && w.waiver_id) byId.set(w.waiver_id, w);
@@ -535,7 +551,7 @@ export async function auditOrchestrator(event) {
     return { ok: true, auditId, skipped: true };
   }
   try {
-    if (!existing) await createAudit({ auditId, fixVersion });
+    if (!existing) await createAudit({ auditId, fixVersion, projectKey });
     await updateAudit(auditId, { status: 'RUNNING' });
     const result = await crawlFixVersion({ fixVersion, projectKey });
     // Clear first so a retried partial run cannot double-insert.
@@ -555,7 +571,7 @@ export async function auditOrchestrator(event) {
     // Include waivers on this audit plus carried-forward waivers on the same Fix Version.
     const [auditWaivers, versionWaivers] = await Promise.all([
       listWaivers(auditId),
-      listWaiversForFixVersion(fixVersion),
+      listWaiversForFixVersion(fixVersion, { projectKey }),
     ]);
     const waiversById = new Map();
     for (const w of [...(versionWaivers || []), ...(auditWaivers || [])]) {
@@ -584,7 +600,11 @@ export async function auditOrchestrator(event) {
 
     // Apply ACTIVE, unexpired time-boxed waivers so waived BLOCKED/UNKNOWN
     // checks flip to CONDITIONAL (naming waiver ID, approver, and expiry).
-    const allResults = applyActiveWaivers([...stage2Results, ...verifiedChecks], waivers);
+    const partial = partialVisibilityCheck(result);
+    const allResults = applyActiveWaivers(
+      [...stage2Results, ...verifiedChecks, ...(partial ? [partial] : [])],
+      waivers
+    );
     const verdict = computeCombinedVerdict(allResults);
 
     await clearGateResults(auditId);
@@ -608,7 +628,7 @@ export async function auditOrchestrator(event) {
     };
   } catch (error) {
     console.error(`audit ${auditId} FAILED:`, error);
-    await updateAudit(auditId, { status: 'FAILED' });
+    if (auditId) await updateAudit(auditId, { status: 'FAILED' }).catch(() => {});
     throw error;
   }
 }
@@ -623,6 +643,7 @@ export async function driftRecheck(event) {
 // --- Nightly waiver expiry (scheduled trigger) ---
 
 export async function expireWaivers() {
+  await ensureSchema();
   const res = await expireLapsedWaivers();
   console.log(`expire-waivers: marked ${res.expired} lapsed waiver(s) EXPIRED`);
   return { ok: true, ...res };
