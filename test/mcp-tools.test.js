@@ -535,10 +535,13 @@ test('manifest: rovo:mcp exposes exactly the six read-only tools', () => {
     'list-release-audits',
     'get-release-dependencies',
   ]);
-  // The write/spike actions stay available to the Rovo agent only.
+  // start-release-audit stays on the Rovo agent only; spike smoke
+  // actions were removed for Marketplace hardening (Dec 17).
   const agentActions = manifestListItems(manifest, 'rovo:agent:', 'actions:');
   assert.ok(agentActions.includes('start-release-audit'));
-  assert.ok(agentActions.includes('llm-smoke-test'));
+  assert.ok(!agentActions.includes('llm-smoke-test'));
+  assert.ok(!agentActions.includes('graph-smoke-test'));
+  assert.ok(!manifest.includes('smoke-test'));
 });
 
 test('manifest: every rovo:mcp tool has an action + function entry, function keys <= 23 chars', () => {

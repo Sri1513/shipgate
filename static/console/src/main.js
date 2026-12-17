@@ -78,8 +78,6 @@ const el = {
   switchAgentBtn: document.getElementById('switchAgentBtn'),
   agentStatus: document.getElementById('agentStatus'),
   runMigrationsBtn: document.getElementById('runMigrationsBtn'),
-  llmSmokeBtn: document.getElementById('llmSmokeBtn'),
-  graphSmokeBtn: document.getElementById('graphSmokeBtn'),
   diagOut: document.getElementById('diagOut'),
   drawerBackdrop: document.getElementById('drawerBackdrop'),
   traceDrawer: document.getElementById('traceDrawer'),
@@ -754,6 +752,11 @@ async function startLiveAudit() {
   showToast(`Queuing live audit for ${projectKey} / ${fixVersion}…`, 'info');
   try {
     const queued = await invoke('startAudit', { fixVersion, projectKey });
+    if (!queued.audit_id) {
+      showToast(`Audit not started — ${queued.reason || 'not authorized for this project.'}`, 'error');
+      setBusy(false);
+      return;
+    }
     const auditId = queued.audit_id;
     showToast(`Audit ${auditId} QUEUED — polling Forge SQL every 2 seconds…`, 'info');
     await loadAuditReport(auditId);
@@ -803,7 +806,8 @@ async function quickCheckGate() {
   }
   setBusy(true);
   try {
-    const res = await invoke('checkGate', { fixVersion });
+    const projectKey = el.projectKey.value.trim() || state.projectKey;
+    const res = await invoke('checkGate', { fixVersion, projectKey });
     showToast(
       `Gate verdict for "${fixVersion}": ${res.verdict} — ${res.reason}`,
       res.verdict === 'READY' ? 'success' : 'info'
@@ -953,28 +957,6 @@ el.runMigrationsBtn.addEventListener('click', async () => {
     el.diagOut.textContent = `Error: ${err?.message || err}`;
   }
 });
-
-el.llmSmokeBtn.addEventListener('click', async () => {
-  el.diagOut.textContent = 'Calling @forge/llm (claude-haiku-5-5)…';
-  try {
-    const res = await invoke('llmSmokeTest', {});
-    el.diagOut.textContent = JSON.stringify(res, null, 2);
-  } catch (err) {
-    el.diagOut.textContent = `Error: ${err?.message || err}`;
-  }
-});
-
-el.graphSmokeBtn.addEventListener('click', async () => {
-  el.diagOut.textContent = 'Querying Atlassian Teamwork Graph…';
-  try {
-    const res = await invoke('graphSmokeTest', {});
-    el.diagOut.textContent = JSON.stringify(res, null, 2);
-  } catch (err) {
-    el.diagOut.textContent = `Error: ${err?.message || err}`;
-  }
-});
-
-// --- Bootstrap Console on Load ---
 
 async function bootstrap() {
   try {
