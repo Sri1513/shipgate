@@ -64,6 +64,8 @@ import {
 } from './mcp/releaseTools.js';
 import { candidateProjectKey, normalizeFixVersion } from './mcp/versionResolve.js';
 import { runInlineAudit } from './mcp/inlineAudit.js';
+import { authorizeProjectBrowse } from './security/authorizeProject.js';
+import { isGraphRateLimited, summarizeGraphOutcome } from './graph/graphDegrade.js';
 
 const AUDIT_QUEUE_KEY = 'audit-orchestrator';
 
@@ -86,9 +88,22 @@ function inferProjectKey(fixVersion, explicitProjectKey) {
 async function resolveFixVersionInput(payload) {
   const requested = payload?.fixVersion || null;
   const projectKey = inferProjectKey(requested, payload?.projectKey);
+  // Authorization gate (AMS-83711): the invoking user must hold
+  // BROWSE_PROJECTS on the target project before any asApp() read
+  // or crawl. Denied => callers fail closed with UNKNOWN.
+  const authorization = await authorizeProjectBrowse(projectKey);
+  if (!authorization.authorized) {
+    console.log(`authorization denied for project ${projectKey}: ${authorization.reason}`);
+    return {
+      fixVersion: requested,
+      projectKey,
+      requestedFixVersion: requested,
+      authorization,
+    };
+  }
   let versionNames = [];
   try {
-    const res = await api.asApp().requestJira(
+    const res = await api.asUser().requestJira(
       route`/rest/api/3/project/${projectKey}/versions`, {});
     if (res.ok) {
       const data = await res.json();
@@ -101,7 +116,7 @@ async function resolveFixVersionInput(payload) {
   if (resolved.normalized) {
     console.log(`fixVersion normalized: "${requested}" -> "${resolved.fixVersion}" (project ${projectKey})`);
   }
-  return { fixVersion: resolved.fixVersion, projectKey, requestedFixVersion: requested };
+  return { fixVersion: resolved.fixVersion, projectKey, requestedFixVersion: requested, authorization };
 }
 
 // --- Read-handler schema guard ---
@@ -130,7 +145,10 @@ function storageReason(error) {
 // --- Rovo actions (shared with rovo:mcp) ---
 
 async function checkReleaseGateInner(payload) {
-  const { fixVersion, projectKey } = await resolveFixVersionInput(payload);
+  const { fixVersion, projectKey, authorization } = await resolveFixVersionInput(payload);
+  if (!authorization.authorized) {
+    return { verdict: 'UNKNOWN', reason: `Not authorized: ${authorization.reason}`, fixVersion: fixVersion || null, blockers: [] };
+  }
   if (!fixVersion) {
     return { verdict: 'UNKNOWN', reason: 'No fixVersion given.', fixVersion: null, blockers: [] };
   }
@@ -219,7 +237,10 @@ export async function checkReleaseGate(payload) {
 
 export async function startReleaseAudit(payload) {
   await ensureSchema();
-  const { fixVersion, projectKey, requestedFixVersion } = await resolveFixVersionInput(payload);
+  const { fixVersion, projectKey, requestedFixVersion, authorization } = await resolveFixVersionInput(payload);
+  if (!authorization.authorized) {
+    return { audit_id: null, projectKey, fixVersion, requestedFixVersion, status: 'UNKNOWN', verdict: 'UNKNOWN', reason: `Not authorized: ${authorization.reason}` };
+  }
   const auditId = `spike-${Date.now()}`;
   // Row first, so the Console can poll audits.status from t=0.
   await createAudit({ auditId, fixVersion });
@@ -360,6 +381,10 @@ export async function validateRemediationAction(payload) {
 }
 
 async function fetchReleaseIssues(projectKey, fixVersion) {
+  const authorization = await authorizeProjectBrowse(projectKey);
+  if (!authorization.authorized) {
+    return { issues: [], error: `Not authorized: ${authorization.reason}` };
+  }
   const jql = `project = ${projectKey} AND fixVersion = "${String(fixVersion).replace(/"/g, '')}" ORDER BY key ASC`;
   const res = await api.asApp().requestJira(route`/rest/api/3/search/jql`, {
     method: 'POST',
@@ -422,15 +447,23 @@ async function fetchGraphHierarchy(issueKeys, jiraIssues) {
   }`;
   const hierarchies = [];
   const errors = [];
+  let rateLimited = false;
   for (const key of targets) {
     const ari = `ari:cloud:jira:${cloudId}:issue/${byKey.get(key).id}`;
     try {
       const res = await api
         .asUser()
         .requestTeamworkGraph(query, { id: ari }, 'shipgate_jiraDependencies');
-      const data = await res.json();
-      if (data.errors && data.errors.length > 0) {
-        errors.push({ key, error: JSON.stringify(data.errors).slice(0, 300) });
+      const data = await res.json().catch(() => ({}));
+      if (isGraphRateLimited(res.status, JSON.stringify(data.errors || ''))) {
+        // 503 PERMISSION_RATE_LIMITED: degrade, keep partial
+        // hierarchies, do not hammer the remaining issues.
+        rateLimited = true;
+        errors.push({ key, error: `Teamwork Graph rate-limited (HTTP ${res.status}); diagnostics degraded, verdict unaffected.` });
+        break;
+      }
+      if (!res.ok || (data.errors && data.errors.length > 0)) {
+        errors.push({ key, error: data.errors ? JSON.stringify(data.errors).slice(0, 300) : `HTTP ${res.status}` });
         continue;
       }
       const connection =
@@ -450,14 +483,22 @@ async function fetchGraphHierarchy(issueKeys, jiraIssues) {
         has_next_page: !!(connection.pageInfo && connection.pageInfo.hasNextPage),
       });
     } catch (error) {
-      errors.push({ key, error: String(error?.message || error) });
+      const message = String(error?.message || error);
+      errors.push({ key, error: message });
+      if (isGraphRateLimited(null, message)) { rateLimited = true; break; }
     }
   }
   return {
-    status: errors.length === targets.length ? 'error' : 'ok',
+    status: summarizeGraphOutcome({
+      queried: targets.length,
+      hierarchies: hierarchies.length,
+      errors: errors.length,
+      rateLimited,
+    }),
     query: 'jiraWorkItemHierarchy',
     issues_queried: targets.length,
     hierarchies,
+    ...(rateLimited ? { degraded: true, retryable: true, reason: 'Teamwork Graph rate-limited (503); partial diagnostics only, audit verdict unaffected.' } : {}),
     ...(errors.length > 0 ? { errors } : {}),
   };
 }
@@ -480,70 +521,6 @@ export async function getReleaseDependencies(payload) {
       fix_version: payload?.fixVersion || null,
     })
   );
-}
-
-export async function llmSmokeTest() {
-  // Spike test 6: Haiku structured reply inside an action, <55s.
-  const response = await chat({
-    model: 'claude-haiku-5-5',
-    messages: [
-      { role: 'user', content: 'Reply with exactly this JSON and nothing else: {"ok": true}' },
-    ],
-  });
-  return { model: 'claude-haiku-5-5', response };
-}
-// --- Teamwork Graph smoke test (test 8) ---
-// Curated queries (no registration needed). Two relationships, same user:
-// assigned (expected 0 — no SHIP issue has an assignee) and reported
-// (expected 25 rows, first page of 38). Raw Cypher at request time is
-// refused for new apps; a persisted customQuery (saved Cypher + queryKey)
-// is Sprint 3 (SHIP-26). Operation names are required by the API
-// (company_operation format). Backend-only: the same query from a Custom UI
-// frontend returns null team nodes with a teamsV2 403, while the backend
-// resolver returns real nodes (community-verified).
-export async function graphSmokeTest(payload) {
-  const userId =
-    payload?.userId || 'ari:cloud:identity::user/712020:3e7a2199-d63e-40de-9183-966e02af9931';
-  const fields = `edges {
-      node {
-        ... on JiraWorkItem {
-          id
-          key
-          summary
-          status {
-            name
-          }
-        }
-      }
-    }
-    pageInfo {
-      hasNextPage
-      endCursor
-    }`;
-  const assignedQuery = `query shipgate_assignedWork($userId: ID!) {
-    atlassianUserAssignedJiraWorkItems(userId: $userId, first: 25) {
-      ${fields}
-    }
-  }`;
-  const reportedQuery = `query shipgate_reportedWork($userId: ID!) {
-    atlassianUserReportedJiraWorkItems(userId: $userId, first: 25) {
-      ${fields}
-    }
-  }`;
-  const [assignedRes, reportedRes] = await Promise.all([
-    api.asUser().requestTeamworkGraph(assignedQuery, { userId }, 'shipgate_assignedWork'),
-    api.asUser().requestTeamworkGraph(reportedQuery, { userId }, 'shipgate_reportedWork'),
-  ]);
-  const assigned = await assignedRes.json();
-  const reported = await reportedRes.json();
-  console.log('graph-smoke-test assigned', JSON.stringify(assigned).slice(0, 1000));
-  console.log('graph-smoke-test reported', JSON.stringify(reported).slice(0, 1000));
-  return {
-    query: 'atlassianUserAssignedJiraWorkItems + atlassianUserReportedJiraWorkItems',
-    userId,
-    assigned,
-    reported,
-  };
 }
 
 export async function auditOrchestrator(event) {
@@ -776,8 +753,6 @@ resolver.define('setPolicyPack', async (req) => {
   return setActivePolicyPack(packId);
 });
 
-resolver.define('llmSmokeTest', () => llmSmokeTest());
-resolver.define('graphSmokeTest', (req) => graphSmokeTest(req.payload));
 resolver.define('runMigrations', () => runMigrations());
 resolver.define('getAgents', async () => {
   const config = await getAgentConfig();

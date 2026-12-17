@@ -14,8 +14,6 @@ modules:
         - get-audit-report
         - list-release-audits
         - get-release-dependencies
-        - llm-smoke-test
-        - graph-smoke-test
       skills:
         - release-evidence-audit
         - migration-and-runbook-check
@@ -164,16 +162,6 @@ modules:
           type: string
           required: false
           description: Optional audit to clear the action against; must exist and be COMPLETE for a SAFE verdict.
-    - key: llm-smoke-test
-      function: llm-smoke-test-fn
-      name: LLM Smoke Test
-      description: Spike-only test — asks Haiku for a one-line JSON reply.
-      actionVerb: GET
-    - key: graph-smoke-test
-      function: graph-smoke-test-fn
-      name: Graph Smoke Test
-      description: Spike-only test — curated Teamwork Graph query for a user's assigned Jira work items.
-      actionVerb: GET
   consumer:
     - key: audit-orchestrator-consumer
       queue: audit-orchestrator
@@ -208,10 +196,6 @@ modules:
       handler: index.inspectEvidenceItem
     - key: validate-remediation-fn
       handler: index.validateRemediationAction
-    - key: llm-smoke-test-fn
-      handler: index.llmSmokeTest
-    - key: graph-smoke-test-fn
-      handler: index.graphSmokeTest
     - key: audit-orchestrator-fn
       handler: index.auditOrchestrator
       timeoutSeconds: 300
